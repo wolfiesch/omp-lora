@@ -1,0 +1,178 @@
+{
+  "_doc": "Copy to privacy.local.json (gitignored) and replace the placeholders with your own names. privacy_audit.py, public_export.py and extract.py read privacy.local.json first and fall back to this file. Every pattern is a Python regex; literal text is matched with `literals`.",
+  "home_paths": [
+    "/Users/alice",
+    "/home/alice"
+  ],
+  "teachers": [
+    "teacher-model-a",
+    "teacher-model-b"
+  ],
+  "sessions_dir": "~/.omp/agent/sessions",
+  "timezone": "UTC",
+  "env_hosts": [
+    "private-host-a",
+    "private-host-b"
+  ],
+  "env_host_skip": [],
+  "exclude_tools_re": "^(?:private_tool_|personal_tool_)",
+  "exclude_text_re": "skill:[/]{2}(?:private-skill-a|private-skill-b)|private-notes\\.md",
+  "auto_seed": {
+    "ssh_config": false,
+    "ssh_json": false,
+    "agents_dir": null,
+    "skills_dir": null,
+    "agents_ignore": [],
+    "skills_ignore": []
+  },
+  "markers": {
+    "home_path": {
+      "literals": [
+        "/Users/alice",
+        "/home/alice"
+      ]
+    },
+    "username": {
+      "literals": [
+        "alice"
+      ],
+      "word": true,
+      "ignore_case": true
+    },
+    "private_project": {
+      "literals": [
+        "example-private-repo"
+      ],
+      "ignore_case": true
+    },
+    "private_host": {
+      "literals": [
+        "example-private-host"
+      ],
+      "ignore_case": true
+    },
+    "tailnet": {
+      "regexes": [
+        "\\.ts\\.net\\b",
+        "\\b100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.\\d{1,3}\\.\\d{1,3}\\b"
+      ]
+    },
+    "skill_uri": {
+      "regexes": [
+        "skill:[/]{2}"
+      ]
+    },
+    "ssh_uri": {
+      "regexes": [
+        "ssh:[/]{2}"
+      ]
+    },
+    "scratchpad": {
+      "regexes": [
+        "scratchpad"
+      ],
+      "ignore_case": true
+    },
+    "omp_internal": {
+      "regexes": [
+        "[~.]?[/]?\\.omp[/]agent[/]"
+      ]
+    },
+    "custom_agent": {
+      "literals": [
+        "example-custom-agent"
+      ],
+      "word": true
+    },
+    "custom_skill": {
+      "literals": [
+        "example-custom-skill"
+      ],
+      "word": true
+    },
+    "email": {
+      "regexes": [
+        "(?<![A-Za-z0-9._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}"
+      ],
+      "ignore_re": "@(?:example\\.(?:com|org|net)|[A-Za-z0-9.-]*\\.(?:invalid|test|example|localhost)|users\\.noreply\\.github\\.com|openssh\\.com|libssh\\.org)$|^git@",
+      "breakdown": false
+    }
+  },
+  "public_markers": {
+    "ai_session_ref": {
+      "regexes": [
+        "\\.omp[/]agent[/]sessions[/]--",
+        "\\b\\d{4}-\\d\\d-\\d\\dT[\\d-]+Z_[0-9a-f]{8}-[0-9a-f]{4}-",
+        "\\b(?:session|agent|history):[/]{2}"
+      ]
+    },
+    "teacher_model": {
+      "regexes": [
+        "\\bclaude-[a-z]+-\\d",
+        "\\bgpt-\\d[\\w.-]*"
+      ],
+      "ignore_case": true
+    },
+    "outside_repo_path": {
+      "regexes": [
+        "(?:\\.\\./){2,}"
+      ]
+    },
+    "private_config_path": {
+      "regexes": [
+        "\\.ssh/omp-lora/"
+      ]
+    }
+  },
+  "public_allow": [
+    {
+      "path": "privacy.example.json",
+      "markers": [
+        "*"
+      ],
+      "reason": "placeholder definitions of the markers themselves"
+    },
+    {
+      "path": "extract.py",
+      "markers": [
+        "omp_internal"
+      ],
+      "reason": "default OMP session directory"
+    },
+    {
+      "path": "tools/capture_prompts.py",
+      "markers": [
+        "omp_internal"
+      ],
+      "reason": "default OMP user agent directory"
+    },
+    {
+      "path": "build_sft.py",
+      "markers": [
+        "ssh_uri",
+        "skill_uri"
+      ],
+      "reason": "the environment filter's own URI-scheme patterns and docs"
+    },
+    {
+      "path": "tools/env_audit.py",
+      "markers": [
+        "ssh_uri",
+        "skill_uri",
+        "scratchpad",
+        "omp_internal"
+      ],
+      "reason": "the audit counts these OMP-internal patterns by design"
+    },
+    {
+      "path": "README.md",
+      "markers": ["ssh_uri", "skill_uri", "scratchpad"],
+      "reason": "prose naming OMP's URI schemes and scratchpad directory, no owner data"
+    },
+    {
+      "path": "docs/*.md",
+      "markers": ["ssh_uri", "skill_uri", "scratchpad"],
+      "reason": "prose naming OMP's URI schemes and scratchpad directory, no owner data"
+    }
+  ]
+}

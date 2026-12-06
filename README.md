@@ -1,0 +1,430 @@
+# omp-lora
+
+Training data and an agentic eval for a LoRA that teaches a local model (first target: Qwen4-35B-A3B) to drive OMP well.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `extract.py` | Stage 1: OMP session logs to tool-calling segments (scrubbed, sharded JSONL), no training policy |
+| `build_sft.py` | Stage 2: segments to weighted SFT windows with current OMP prompts, holdout, and validation split |
+| `tools/capture_prompts.py` | Records the system prompts and tool schemas OMP sends, per agent type (scripted capture or logging proxy) |
+| `tools/edit-validate/` | Rust CLI that checks hashline `edit` inputs with the parser of the installed OMP build |
+| `eval/tasks.py` | Core suite: 20 small fixture tasks, each with a deterministic behavioral check |
+| `eval/tasks_hard.py` | Hard suite: 12 spec, debugging, refactor, perf, and test-writing tasks scored by hidden tests |
+| `eval/run.py` | Runs every task through headless `omp -p --mode json`, then scores it |
+| `eval/replay.py` | Offline eval: scores a model's next turn on held-out SFT windows (call validity, edit grounding, tool choice, output tokens) |
+| `eval/compare.py` | Paired comparison of replay runs on shared turns, with window-bootstrap intervals |
+| `eval/nll.py` | Held-out NLL of trained tokens as scored by a vLLM server (base or served adapter) |
+| `eval/render_parity.py` | Checks that a vLLM server renders replay requests to the token ids training used |
+| `train/format.py` | Encodes SFT windows with Qwen4's own chat encoder into `input_ids` and loss `labels` |
+| `train/test_format.py` | Checks the encoding against the tokenizer's chat template on real windows |
+| `train/train.py` | PEFT LoRA SFT on the token windows: trained-token loss, checkpoints with resume, val loss and accuracy |
+| `tools/gpu_box.py` | Daytona spot GPU sandboxes: create, ssh config, TTL, teardown, cost receipt |
+| `tools/box_sync.sh`, `tools/box_setup.sh` | Copy the repo and data to a box; install weights and the serve or train stack |
+| `tools/serve_vllm.sh` | bf16 vLLM server for the replay arms, optionally with a LoRA adapter |
+| `tools/lora_adapters.py` | `merge-qkv-gate` makes a converted LoRA GGUF loadable by llama.cpp; `bake-scale` writes a serving scale into a PEFT or GGUF adapter |
+| `tools/privacy_audit.py`, `tools/env_audit.py` | Count private and environment markers per window, split into trained turns and context; gate on rates |
+| `tools/public_export.py` | Export the tracked tree to a fresh directory and fail on any private marker |
+| `privacy.example.json` | Placeholder privacy config; copy to the gitignored `privacy.local.json` |
+| `rft/pool.py`, `rft/repos.json` | Public bug-repair task pool: pinned open-source Python repos, injected mutations caught by their own tests, train and held-out repos |
+| `rft/rollout.py`, `rft/isolation.py` | Runs stock OMP on pool tasks in an isolated home against an OpenAI-compatible server and grades each run with the pinned suite |
+| `rft/export.py` | Keeps the leanest passing, grounded, error-free rollouts per task as SFT windows, pairs them with failed ones for DPO |
+| `mtp/` | Fine-tunes Qwen4's MTP draft head on the model's own OMP outputs and exports it to llama.cpp GGUF and oMLX; `mtp/FEASIBILITY.md` (method, results), `mtp/MEASURE.md` (Mac measurement) |
+| `tools/bench_context.py` | Prefill and decode at 4k to 64k prompt tokens on llama.cpp and oMLX, base vs adapter |
+| `docs/writeup.md` | Results and lessons for readers outside this repo |
+| `data/` | Generated output, gitignored |
+
+## Dataset
+
+```sh
+python3 extract.py --out data/segments            # all OMP session logs (default: the OMP sessions directory)
+python3 extract.py --limit 300 --out data/smoke   # quick check
+```
+
+- One record per segment of a session's active branch. A compaction starts a new segment that opens with the compaction summary, replays the kept tail with `train: false`, then continues.
+- Messages use OpenAI chat format: assistant `tool_calls`, `reasoning_content`, and the source `model`; tool messages carry `is_error`.
+- Injected harness messages (async results, wakeups, peer messages) become user messages tagged with `source`.
+- Dropped: abandoned branches, errored or aborted assistant turns, tool calls without results, and whole sessions that touch personal-account tools or skills (`exclude_tools_re`, `exclude_text_re` in the privacy config; see [Privacy](#privacy)).
+- Scrubbed: API keys, cloud and VCS tokens, JWTs, private keys, secret-looking assignments, email addresses, tailnet hosts and IPs. Home directories listed in the privacy config (plus `$HOME`) are replaced with `~`; `--keep-home` keeps them. Tool-call arguments are scrubbed value by value before JSON encoding, so a redaction never breaks the JSON or eats an escaped newline.
+- Tool results are capped at 12,000 characters (head and tail kept).
+- Logs keep no tool schemas, and the system prompts they keep are personal; `build_sft.py` attaches captured current ones.
+
+## SFT set
+
+```sh
+(cd tools/edit-validate && cargo build --release)   # once per OMP build
+python3 tools/capture_prompts.py capture        # -> data/prompts/omp-<version>/{intent,plain}/<agent>.json
+python3 build_sft.py                            # -> data/sft/{train,val}.jsonl + manifest.json
+python3 build_sft.py --min-tokens 16384 --max-tokens 24576 --main-share 0.7 \
+  --n-train 2500 --n-val 200 --out data/sft-v1   # v1: small, main-heavy first cut
+python3 build_sft.py --segments data/segments data/segments-remote --prompts data/prompts/omp-19.4.1 \
+  --min-tokens 16384 --max-tokens 24576 --main-share 0.7 --edit-bonus 0.5 --n-train 4000 --n-val 200 --seed 0 \
+  --no-env-filter --no-anonymize-home --out data/sft-v3   # v3 (byte-identical rebuild)
+python3 build_sft.py --segments data/segments data/segments-remote --prompts data/prompts/omp-19.4.1 \
+  --min-tokens 16384 --max-tokens 24576 --main-share 0.7 --edit-bonus 0.5 --n-train 4000 --n-val 200 --seed 0 \
+  --out data/sft-v4                                       # v4: environment filter and home anonymization on
+```
+
+`tools/edit-validate` builds against the public OMP release `v19.4.1` (the crate `omp-edit`); change the `tag` in its `Cargo.toml` when OMP moves. To build against a local OMP checkout instead, create the gitignored `.cargo/config.toml` at the repo root:
+
+```toml
+[patch."https://github.com/can1357/oh-my-pi"]
+omp-edit = { path = "/path/to/oh-my-pi/crates/edit" }
+```
+
+Prompt capture runs headless `omp` under an `omp-lora-capture` profile with the eval flags and the `qwen4-eval` provider and model ids, behind a scripted model that spawns one subagent of every available type. It runs twice, with tool intents (`i`) on and off. Each capture stores the system prompt, the tool schemas, and the date and cwd reminder OMP prepends to the first user turn, with `{{CWD}}` and `{{DATE}}` placeholders. Agents whose frontmatter pins a model the profile lacks are not captured. `capture_prompts.py serve --upstream URL --log DIR` is a pass-through logging proxy for real runs.
+
+Policy, all in `build_sft.py`:
+
+| Rule | Effect |
+| --- | --- |
+| Teachers | Only turns from the configured teacher models (the `teachers` list in `privacy.local.json`) get weight 1; other turns stay as context |
+| Errors | A turn whose tool call errored gets weight 0; the turn after it (recovery) keeps weight 1 |
+| Validity | Calls must name a tool in the current schema for that agent type, match its parameters, and (for `edit`) parse with OMP's hashline parser; otherwise weight 0. Exact rewrites first: null optionals dropped, `i` dropped where the tool has none, bash `cwd` folded into `cd DIR && ...` |
+| Prompts | Captured system prompt and tools for the segment's agent type; intent variant only when every call carries `i`; cwd and local session date filled into the first user turn |
+| Windows | `--min-tokens`..`--max-tokens` estimated tokens including the prompt (default 16-32k); each trained turn lands in one window. Every window shows the request it serves: the latest genuine user message (carried from an earlier segment of the same session when the segment starts on a compaction or injected message), then up to 25% preceding context at weight 0, always including the block just before the trained span. A window with no room for its request and that block is dropped, so no window starts mid-task with no context |
+| Retired tools | A window whose context calls a tool missing from its prompt's tools (`hub`, `yield`, `context_notes`, ...) is dropped, so the model never sees calls it cannot make |
+| Grounding | A trained `edit` whose `[PATH#TAG]` anchors appear nowhere earlier in the window gets weight 0 in that window; training on it would teach invented tags |
+| Holdout | Session groups (session plus subagents) whose cwd or tool arguments mention `omp-lora` are excluded everywhere |
+| Environment | `--env-filter` (default; `--no-env-filter` reproduces v3): a trained turn whose text or calls mention `ssh://`, `skill://`, a `.omp` path, or a private host (the config's `env_hosts` plus `~/.ssh/config` aliases when `auto_seed.ssh_config` is on), or that calls `todo`, is context only; a window with any such assistant call is dropped; trained `eval` turns are kept at most `--eval-cap` (1) per window and none where eval is over `--eval-max-share` (0.25) of assistant turns |
+| Home | `--anonymize-home` (default): the config's home directories and `$HOME` become `~` everywhere (`/home/user` inside quoted call arguments, where `~` does not expand) |
+| Split | Groups that started in the last 14 days are the validation pool; training samples `--n-train` windows weighted toward edit and recovery turns. `--main-share` fixes the share of main-agent windows in both splits. Output lines are shuffled |
+
+Records are OpenAI chat format with `messages`, `tools`, and `meta` (including the session `cwd`); assistant messages carry `weight`. `manifest.json` counts every drop and weight-0 reason.
+
+## Privacy
+
+Personal sessions make a personal adapter: the windows carry private project names, home paths, host names, and custom agent definitions, and a model trained on them reproduces that environment (see the Mac check of v3). Adapters trained on personal sessions stay private; the public adapter comes from [RFT on public tasks](#rft-on-public-tasks).
+
+`privacy.example.json` holds placeholder markers; copy it to the gitignored `privacy.local.json` and fill in your own names, home directories, hosts, teacher models, and exclusion patterns. `extract.py`, `build_sft.py`, the audits, and the export check all read it.
+
+```sh
+uv run tools/privacy_audit.py data/sft-v3/train.jsonl data/sft-v3/val.jsonl --json data/report/privacy-sft-v3.json
+uv run tools/privacy_audit.py data/sft-v4/train.jsonl --max-rate home_path:trained=0   # exits nonzero over a limit
+uv run python tools/env_audit.py data/sft-v4/train.jsonl --json data/report/env-audit-v4-train.json
+uv run tools/public_export.py --source worktree /tmp/omp-lora-public-check     # exits 1 on any hit
+```
+
+- `privacy_audit.py` counts each marker per window three ways: anywhere, in trained turns, and only in context (system prompt, tool docs, user turns, tool results, masked reasoning). `--max-rate MARKER=F`, `MARKER:trained=F`, and `MARKER/LABEL=F` gate on those rates.
+- `env_audit.py` counts the environment-filter markers per message class and turn.
+- `public_export.py` exports the tracked tree (`--source head`, default) or what git would commit now (`--source worktree`) into a fresh directory with one commit under a neutral identity, scans every line and path against the markers plus `public_markers`, and exits 1 on any hit. `public_allow` exempts a path from named markers, for example the docs that name OMP's URI schemes.
+
+Audit of `sft-v3` train (4,000 windows):
+
+| Marker | Any | Trained turns | Context only |
+| --- | --- | --- | --- |
+| Private project names | 93.0% | 76.7% | 16.3% |
+| Home path | 98.8% | 45.3% | 53.5% |
+| Private host | 58.3% | 24.3% | 34.0% |
+| `skill://` | 4.4% | 2.7% | 1.7% |
+| Custom agent names | 98.7% | 5.9% | 92.8% |
+
+Environment markers in trained turns, `sft-v3` against `sft-v4` (`data/report/env-audit-v{3,4}-train.*`):
+
+| Marker | v3 turns (of 15,682) | v3 windows (of 4,000) | v4 turns (of 13,552) | v4 windows |
+| --- | --- | --- | --- | --- |
+| `ssh://` | 251 (1.6%) | 139 (3.5%) | 0 | 0 |
+| `skill://` | 110 (0.7%) | 108 (2.7%) | 0 | 0 |
+| `.omp` paths | 624 (4.0%) | 390 (9.8%) | 0 | 0 |
+| Home paths | 4,285 (27.3%) | 1,814 (45.4%) | 0 | 0 |
+| Private host | 2,308 (14.7%) | 968 (24.2%) | 0 | 0 |
+| `todo` calls | 341 (2.2%) | | 0 | 0 |
+| `eval` calls | 1,139 (7.3%) | 17.2% | 230 (1.7%) | 5.8% |
+| Largest private project name (not filtered) | 5,661 (36.1%) | 2,144 (53.6%) | 4,419 (32.6%) | 1,780 (44.5%) |
+
+`sft-v4` keeps 3,874 tokenized train windows (58.6M tokens, 3.00M trained, 21% fewer than v3). Tool results and user turns still mention hosts and `.omp` paths as inputs, and private project names remain in trained turns, so a v4 adapter would also stay private. v4 is built and tokenized but not trained.
+
+## Training format
+
+```sh
+uv run train/test_format.py                                            # encoding checks on 3 real val windows
+uv run train/format.py data/sft-v1/train.jsonl -o data/sft-v1/train.tokens.jsonl
+```
+
+Qwen4 has no Jinja chat template: its tokenizer renders chats with a Python encoder (`Qwen4ChatEncoder`), so stock trainers cannot read the per-turn `weight`. `train/format.py` encodes each window with that encoder (tokenizer files from `Qwen/Qwen4-35B-A3B` in `data/qwen4-tokenizer/`) and emits `{id, input_ids, labels}`, with labels `-100` everywhere except weight-1 assistant turns. The untrained tail after the last trained token is cut.
+
+Thinking policy (v1): the whole `<think>...</think>` block is masked from the loss and teacher reasoning stays in the context. Teacher reasoning is a short provider summary or empty on 28-74% of trained turns depending on the teacher, so supervising it would teach Qwen4 to think less and in a foreign style. The loss covers the visible reply, the tool calls, and `<|im_end|>`.
+
+`test_format.py` checks, per window: the ids equal the tokenizer's own chat template, the trained spans are exactly the weight-1 turns' content, calls, and end token, no thinking token is trained, and each turn's generation prompt is a prefix of the full encoding.
+
+Sequence length sets the trainer's memory budget. `format.py --max-len` drops longer windows; on `sft-v1` train (real Qwen4 tokens, after the untrained tail is cut):
+
+| `--max-len` | Windows kept | Tokens kept |
+| --- | --- | --- |
+| 12,288 | 397 (16%) | 4.3M |
+| 16,384 | 1,427 (57%) | 19.2M |
+| 20,480 | 2,395 (96%) | 36.7M |
+| 24,576 | 2,493 (100%) | 38.9M |
+
+The captured main-agent prompt alone is about 11k tokens, so caps below 16k leave little conversation. Prefer `--max-len 20480` with gradient checkpointing and chunked cross-entropy, and check peak memory on a 5-step smoke run before a full run.
+
+## Training
+
+```sh
+uv run train/train.py --tiny --train data/sft-v1/train.tokens.jsonl --val data/sft-v1/val.tokens.jsonl \
+    --out data/runs/tiny --crop 512 --limit 8 --grad-accum 2 --eval-windows 2   # CPU pipeline check
+```
+
+GPU runs use the box flow under [GPU runs](#gpu-runs-daytona).
+
+`train.py` trains a PEFT LoRA (rank 16, alpha 32) on the attention, linear-attention, and shared-expert projections of every layer, about 19M parameters; the routed experts stay frozen. The loss is cross-entropy over the trained tokens only, computed in chunks without building full-vocabulary logits, and a step's loss is the mean over all trained tokens of its `--grad-accum` windows. The 41 GB PLE n-gram table of layer 2 stays in host memory. Each run writes `metrics.jsonl` (step loss, learning rate, gradient norm, throughput, peak GPU memory, and val loss and next-token accuracy on the first `--eval-windows` val windows) and `ckpt-NNNNN/` adapters with optimizer state; rerunning with the same `--out` resumes from `latest`.
+
+`tools/box_setup.sh train` installs torch 2.15.0+cu132 (with triton 3.9, which the flash-linear-attention kernels want on Hopper) and the pinned training packages into `/work/venv-train` with uv. `train.py` sets `TRITON_DEFAULT_FP_FUSION=1`, the value the validated runs used.
+
+Trial run `trial` (2026-12-04, spot H200): 200 train windows (3.0M tokens, 234k trained), `--grad-accum 4`, 50 steps at lr 1e-4, rank 16. It took 22.5 min of training at 2,300 tokens/s with a peak of 88 GB GPU memory, plus 82 s to load the model. On the first 16 val windows, loss fell from 0.557 to 0.514 at step 25 and 0.509 at step 50, and next-token accuracy on trained tokens rose from 0.864 to 0.871. The sandbox ran 57 minutes in total. Outputs are in `data/runs/gpu/runs/trial/`.
+
+## Eval
+
+```sh
+python3 eval/run.py --selftest                                       # every check fails on the untouched fixture
+python3 eval/run.py --out data/eval/<run>                            # local Qwen4 via the qwen4-eval profile
+python3 eval/run.py --suite hard --harness full --out data/eval/<run>
+python3 eval/run.py --profile '' --model PROVIDER/REFERENCE_MODEL --out data/eval/reference
+python3 eval/run.py --rescore --out data/eval/<run>                  # re-run checks after fixing one
+```
+
+The `qwen4-eval` profile (`~/.omp/profiles/qwen4-eval/agent/models.yml`) points provider `local-qwen4` at a llama-server on `127.0.0.1:18090`. Its `agent/agents/` links the user's agent definitions directory, the same set the prompt capture profile links, so the `task` tool offers the same agents as the training prompts. Every run disables skills, rules, context files, and extensions. `--harness lean` (default) also disables LSP and limits tools to `read,grep,glob,edit,write,bash`; `--harness full` keeps OMP's default built-in tool set, which tests tool selection. Full-harness runs before 2026-12-04 17:13 PST (`baseline-qwen4-all-full`) predate those links.
+
+Task wording changes break comparison for that task only. `write-cli` now defines a whitespace-only line as blank; runs before 2026-12-04 20:45 PST (including `qwen4-all-full-{noagents,agents}-r3`) used the ambiguous "non-empty lines" wording, so compare `write-cli` results only between runs on the same wording.
+
+Suites: `core` (default), `hard`, `all`. Hidden tests in the hard suite are written into the workdir only after the agent finishes. `hard-write-tests` is scored by mutation testing: the agent's tests must pass on the real implementation and fail on four mutants.
+
+Scored per task: pass/fail from the check (protected test files must stay byte-identical), turns, tool calls, tool errors by tool, output tokens, and wall time. `summary.md` aggregates pass rate, tool error rate, edit error rate, assistant turns, and output tokens.
+
+Base Qwen4 passes 92-93 of 96 runs, so pass rate has little room to show a LoRA gain. Efficiency has room: per task, Qwen4 takes 5.3 turns and 1,890 output tokens (`qwen4-all-full-agents-r3`) where Sonnet takes 3.3 turns and 391 tokens (`reference-sonnet`, core suite). Compare turns and output tokens alongside pass rate.
+
+### Replay eval
+
+```sh
+python3 eval/replay.py --limit 50 --out data/eval/replay-<run>        # base Qwen4 on the eval server
+python3 build_sft.py --min-tokens 16384 --max-tokens 24576 --n-train 0 --n-val 1000 --out data/sft-v1-valpool
+python3 eval/replay.py --windows data/sft-v1-valpool/val.jsonl --teacher-tool edit --limit 70 \
+  --out data/eval/replay-<run>-edit                                   # ~100 teacher edit turns
+```
+
+For each trained turn of the first `--limit` val windows, `replay.py` sends the window up to that turn to an OpenAI-compatible server (default the `qwen4-eval` llama-server) and scores the reply: reply ok (no error, not cut at `--max-tokens`), calls valid against the schema and OMP's edit parser, edits anchored only to tags seen earlier in the window, same first tool as the teacher, and output tokens. The request carries the thinking flags and token budget OMP sends this server. Turns of a window run in order so the prompt cache reuses the prefix; results append to `results.jsonl`, so rerunning with the same `--out` resumes. `--teacher-tool edit` scores only turns where the teacher edited: `sft-v1` val holds 25 edit windows in 200, too few to measure the edit error rate, so the edit slice draws from a 1,000-window val sample. Compare an adapter only against a base run on the same engine and quantization: an adapter served on oMLX (oQ4e) needs a base oMLX replay, not the llama.cpp one.
+
+`--engine vllm` sends no thinking flags (vLLM applies the model's defaults); `--workers N` replays N windows at once, keeping each window's turns in order.
+
+## RFT on public tasks
+
+The public adapter trains on Qwen4's own successful trajectories (rejection sampling, STaR-style) instead of on personal sessions: stock OMP prompts, no custom agents, no private repositories, and the model's own reasoning in its own voice.
+
+```sh
+python -m rft.pool --workers 8                                     # venv with rft/requirements.txt -> data/rft/pool/{train,heldout}.jsonl + stats.json
+PATH="$STOCK_OMP_DIR:$PATH" python -m rft.rollout --base-url http://127.0.0.1:18000/v1 \
+  --out data/rft/rollouts/daytona-train --n 4 --workers 16 --max-time 300    # resumable; --n 8 appends reps
+uv run rft/export.py --run data/rft/rollouts/daytona-train --out data/rft/public-rft
+uv run train/format.py data/rft/public-rft/sft.jsonl --train-thinking -o data/rft/public-rft/train.tokens.jsonl
+uv run train/format.py data/rft/public-rft/val.jsonl --train-thinking -o data/rft/public-rft/val.tokens.jsonl
+PATH="$STOCK_OMP_DIR:$PATH" python -m rft.rollout --split heldout --base-url ... --serve-model lora --out data/rft/rollouts/heldout-lora   # vLLM's name for the adapter; OMP's config is unchanged
+```
+
+- **Tasks.** `rft/repos.json` pins ten MIT or BSD Python libraries at exact commits. `pool.py` injects one mutation per task (removed return or branch, swapped arguments, negated condition, wrong default, off-by-one, and five more kinds), keeps it only if the repo's own suite catches it, and writes a prompt naming the failing tests: fix the library, do not touch tests or test configuration, run `pytest -q`. Seven repos (213 tasks) are for training and three disjoint repos (60 tasks: cachetools, natsort, semver) are held out; training runs cannot select held-out ids and the exporter drops them.
+- **Rollouts.** `rollout.py` runs the pinned stock OMP release binary (`$STOCK_OMP_DIR`), not a source checkout, with a fresh home and default profile per run, under a macOS `sandbox-exec` profile that denies by default: reads only of system directories, the OMP binary, the Python runtime, the task workdir, and the timezone database; writes only in the workdir; network only to the local inference relay. The owner's session logs and `privacy.local.json` are unreadable from inside. Python comes from a neutral venv (`rft/requirements.txt`) so tracebacks carry no owner paths. A run passes when the pinned suite's outcomes match the clean baseline and the test files are unchanged.
+- **Selection.** `export.py` keeps up to `--keep` (2) passing rollouts per task with zero tool errors, no loops, and every `edit` anchored to tags the run had already seen, preferring fewest turns, then fewest output tokens. 5% of tasks (by hash) become validation; all reps of a task stay in one split. Each kept training rollout is paired with a failed or errored one of the same task for `dpo.jsonl`.
+- **Thinking.** `format.py --train-thinking` puts Qwen4's own `<think>` blocks in the loss. The v1/v3 policy masked them because the teachers' reasoning was a short provider summary; these are the model's own tokens. Token ids are re-rendered from the transcript with Qwen4's encoder, not taken from the server.
+- **Throughput.** A 20-task stratified tranche at 8 workers ran 20 rollouts in 332 s (about 217 per hour) against one H200; the laptop side used under half a core. At 16 workers, 461 rollouts took 3,226 s (about 514 per hour) and vLLM still had spare KV cache, so the laptop is the limit. Each rollout's workdir takes about 140 MB in `/tmp/rft-work`; at 32 workers a nearly full laptop disk ran out of space and the affected runs (`ENOSPC` in the OMP log) were dropped and rerun.
+- **Collection run (2026-12-05).** 852 rollouts (213 train tasks, 4 reps, `--max-time 300`): 635 passed (74.5%), and 172 of 213 tasks passed at least once. Export kept 306 grounded passes, rejected 23 invalid trajectories, and wrote 231 train windows (5.47M tokens, 1.18M trained), 12 val windows, and 205 DPO pairs. Windows run long because a whole rollout is one window: median 21.5k tokens, 90th percentile 38k, maximum 59k.
+- **Training.** `--max-len 49152` keeps 228 of 231 windows and 95% of trained tokens. At 59k tokens the QSA indexer's score tensor (quadratic in length) runs a single H200 out of memory even with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; at 48.8k the peak is 125 GB at about 2,260 tokens/s. Run `rft-public`: rank 16, alpha 32, lr 1e-4, 2 epochs, 4 windows per step, eval on all 12 val windows every 19 steps. 114 steps took 3,511 s. Val loss went from 0.3857 to 0.3787 by step 38 and stayed there (0.3786 at step 114); token accuracy held near 0.859. The data is the model's own output, so there is little for the loss to move.
+- **Held-out eval (2026-12-06).** The 60 held-out tasks, 4 reps each, base and `rft-public` (ckpt-00114) served by the same vLLM with the adapter loaded at runtime, 16 workers per arm run concurrently, `--max-time 300`. The relay rewrites the request's model name (`--serve-model`), so the OMP profile is identical in both arms.
+
+  | | base | rft-public |
+  | --- | --- | --- |
+  | Passed | 178 / 240 (74.2%) | 184 / 240 (76.7%) |
+  | Tasks passed at least once / all 4 times | 52 / 35 | 54 / 36 |
+  | Per repo: cachetools, natsort, semver | 59, 58, 61 of 80 | 59, 61, 64 of 80 |
+  | Failures at the 300 s budget / test failures | 60 / 2 | 55 / 1 |
+  | Passing runs, per task: turns, wall, tool errors | 12.1, 139 s, 0.78 | 12.3, 136 s, 0.68 |
+
+  The paired per-task difference is +2.5 points (95% bootstrap CI over tasks -2.1 to +7.5), so the adapter does not overfit the seven training repos and does not measurably help on three unseen ones. On tasks both arms solved, the adapter's passing runs use 0.93x the output tokens (CI 0.84 to 1.05, 51 tasks). Nearly every failure is a run that hit the time budget, under 32 concurrent agents on one H200; `rollout.py` now labels those `hit the 300s time budget` instead of `OMP failed`. ckpt-00057 (epoch 1, val loss 0.3787 against 0.3786) was not evaluated, since ckpt-00114 shows no held-out regression. Outputs: `data/rft/rollouts/heldout-{base,lora}`.
+- **Mac regression check, other languages (2026-12-06).** The training tasks are all Python, so the core suite (20 tasks including `js-bug`, `ts-bun-bug`, `go-bug`) ran on the Mac with `lora-rft-public-merged-f16.gguf` (ckpt-00114, converted and `merge-qkv-gate`d as in `data/mac-lora/REPORT.md`) on one llama-server, 3 rounds alternating adapter scale 0 and 1. Base passed 57 of 60 runs and the adapter 59 of 60; both passed all 9 JS, TypeScript, and Go runs. Totals over 60 runs: turns 308 vs 318, output tokens 53.1k vs 49.2k (-7%), wall 1,165 s vs 1,170 s, tool errors 11 vs 16 (4 of them in `ts-bun-bug`, all `bash` and `edit` retries in passing runs). Runs: `data/eval/mac-core-{base2,rftpub}-r{0,1,2}`.
+
+## GPU runs (Daytona)
+
+```sh
+omp-env run DAYTONA_API_KEY -- python3 tools/gpu_box.py up train --ttl-hours 12   # spot 1x H200, ssh alias omplora-train
+tools/box_sync.sh train && ssh -F "$OMP_LORA_SSH_DIR/train.conf" omplora-train 'cd /work/omp-lora && tools/box_setup.sh train'
+/work/venv-train/bin/python train/train.py --train data/sft-v1/train.tokens.jsonl --val data/sft-v1/val.tokens.jsonl \
+  --model /models/Qwen4-35B-A3B --out /work/runs/v1 --eval-every 50               # on the box
+tools/serve_vllm.sh /work/adapters/v1                                              # on the box: base + adapter `lora`
+python3 eval/nll.py --model lora                                                   # on the box: held-out NLL
+ssh -F "$OMP_LORA_SSH_DIR/train.conf" -N -L 18000:127.0.0.1:8000 omplora-train  # laptop: tunnel to vLLM
+python3 eval/replay.py --engine vllm --base-url http://127.0.0.1:18000/v1 --model lora --workers 16 \
+  --windows data/sft-v1/val.jsonl --limit 200 --out data/eval/replay-vllm-<run>
+python3 eval/compare.py data/eval/replay-vllm-base-lorasrv-v1 data/eval/replay-vllm-<run>
+omp-env run DAYTONA_API_KEY -- python3 tools/gpu_box.py down train                # delete as soon as the evals finish
+```
+
+- `gpu_box.py` writes a cost receipt to `data/gpu/NAME.json`; record every sandbox in the spend ledger. GPU sandboxes bill until deleted, and stopping one deletes it. It writes each box's ssh config, with a short-lived token, to `$OMP_LORA_SSH_DIR/NAME.conf` (mode 0600; default `$HOME/.ssh/omp-lora`); `gpu_box.py ssh NAME` refreshes the token.
+- Spot boxes can be reclaimed at any time, even minutes after start: ssh then closes with `closed by remote host` and `gpu_box.py ls` no longer lists the box. Rerun `up` and `box_sync.sh`; anything not yet copied to `/vol` is gone.
+- When the 1Password CLI is locked (`error initializing client: authorization timeout`, for example while nobody is at the laptop), use `omp-env run --source keychain DAYTONA_API_KEY -- ...`.
+- The volume `omp-lora` is mounted at `/vol` on every box. It accepts new files only: appending to or overwriting a file there fails with `EPERM`, and copies out of it lose the executable bit. `train.py` appends to `metrics.jsonl` and replaces `latest`, so keep `--out` on `/work` and copy each `ckpt-NNNNN/` to `/vol` as it lands; a preempted box loses `/work`.
+- `box_sync.sh ROLE [NAME]` syncs to box `omplora-NAME` (default: ROLE), so two boxes of one role can run side by side; `SFT=data/<set>` picks the data set it copies (default `data/sft-v1`).
+- Replay runs on the laptop through the tunnel, so the val windows stay local; only token ids go to the box.
+- Compare an adapter with the base model served by the same LoRA-enabled server: enabling LoRA changes the base model's kernels (the QSA indexer projection stays unfused).
+- `eval/nll.py` should match the trainer's eval loss on the same windows; a gap means vLLM applies the adapter differently from PEFT.
+
+### v1 results (2026-12-05)
+
+Two adapters on `sft-v1` (2,395 train windows of at most 20,480 tokens, one epoch, lr 1e-4): `v1` is rank 32 on the attention and linear-attention projections (28.5M params, 150 steps of 16 windows, the Unsloth trainer of commit `03e7702`); `epoch1` is rank 16 on those plus the shared-expert MLP (19.2M params, 599 steps of 4 windows, `train/train.py`). Both served by vLLM bf16 on one H200. Replay deltas are paired by turn against the base model on the same server, with 95% window-bootstrap intervals; a repeat base run moved every rate metric by at most 1 point on the general slice. `train/train.py` replaced the Unsloth trainer because it reached a lower held-out NLL with fewer parameters and less GPU memory (88.6 vs 106.8 GiB peak).
+
+| Metric | Base | v1 (r32) | epoch1 (r16) |
+| --- | --- | --- | --- |
+| Held-out NLL, 48 val windows (token mean) | 0.603 | 0.543 | 0.534 |
+| Invalid calls, general slice (791 turns) | 2.7% | 0.3% (-2.3 [-3.6, -1.1]) | 1.1% (-1.5 [-2.8, -0.3]) |
+| Output tokens per turn, general slice | 425 | 338 | 306 |
+| Same tool as teacher, general slice | 60.8% | 62.8% | 59.8% |
+| Cut at max tokens, general slice | 0 | 0 | 8 of 820 |
+| Invalid edit calls, edit slice (171 turns) | 4.0% | 0.9% | 0.0% (-4.0 [-7.8, -1.0]) |
+| Ungrounded edits, edit slice | 4.0% | 2.8% | 0.0% (-4.0 [-7.5, -1.0]) |
+| Same tool as teacher, edit slice | 56.1% | 59.6% | 64.3% (+8.2 [+0.6, +15.3]) |
+
+Runs: `data/runs/v1/`, `data/runs/gpu-epoch1/runs/epoch1/`, `data/eval/replay-vllm-{base-lorasrv-v1,v1,epoch1-r16}{,-edit}`; checkpoints 20, 40, and 60 of `v1` are in `data/eval/replay-vllm-v1-ck*`. The general slice has only about 30 edits, so its edit rates swing by 10 points between repeat base runs. Spend ledger: `data/daytona/ledger.md`.
+
+### v3 results (2026-12-05)
+
+`v3` answers a review of `epoch1`: 739 of the 2,500 `sft-v1` training windows started mid-segment with no context, compaction-anchored windows lacked the user request, and an edit weight of 2.0 skewed sampling toward edits. `sft-v3` anchors every window on its request (see Windows above), lowers `--edit-bonus` to 0.5, and adds the remote-worker sessions: 3,834 train windows of at most 20,480 tokens (59.1M tokens, 3.79M trained). Training used `train/train.py` with the `epoch1` settings (rank 16, alpha 32, attention, linear-attention, and shared-expert projections, lr 1e-4, 4 windows per step) for one epoch: 959 steps in 4.3 h on one H200 spot box (15.9 s/step, 88.6 GiB peak). Trainer eval loss on 16 val windows fell from 0.623 to 0.562.
+
+On `sft-v3` val (200 windows, request-anchored like training), served by one vLLM bf16 server with all arms loaded; deltas are paired by turn against base with 95% window-bootstrap intervals:
+
+| Metric | Base | epoch1 | v3 |
+| --- | --- | --- | --- |
+| Held-out NLL, 197 val windows (token mean) | 0.638 | 0.581 | 0.581 |
+| Turns with only valid calls, general slice (726 turns) | 97.1% | 98.9% (+1.8 [+0.3, +3.3]) | 99.3% (+2.2 [+0.9, +3.6]) |
+| Invalid calls, general slice | 2.5% | 1.1% | 0.6% (-1.9 [-3.1, -0.7]) |
+| Ungrounded edits, general slice (37 base edit turns) | 24.3% | 2.0% | 4.2% (-20.2 [-34.9, -7.4]) |
+| Same tool as teacher, general slice | 58.8% | 61.4% | 61.3% (+2.5 [-1.1, +6.1]) |
+| Output tokens per turn, general slice | 439 | 299 | 301 (-138 [-186, -90]) |
+| Cut at max tokens, general slice (738 turns) | 0 | 1 | 0 |
+| Turns with only valid calls, edit slice (178 turns) | 92.1% | 99.4% | 98.9% (+6.7 [+2.6, +11.3]) |
+| Invalid edit calls, edit slice | 9.5% | 0.8% | 1.6% (-7.9 [-14.7, -2.0]) |
+| Same tool as teacher, edit slice | 55.1% | 65.7% | 67.4% (+12.4 [+6.2, +18.7]) |
+| Output tokens per turn, edit slice | 381 | 295 | 284 (-96 [-180, -27]) |
+
+Checkpoints 300 and 600 reached NLL 0.589 and 0.583; 600 already matched the final adapter on the replay metrics. Paired against `epoch1`, `v3` shows no significant difference on any metric of either slice. 128 of the 200 val windows carry their request across a compaction; on their 484 turns `v3` made 2 ungrounded edits in 34 and base 3 in 21, with no cut-off replies. No session group of any val set appears in the `sft-v1` or `sft-v3` training sets.
+
+Cross-check on the legacy `sft-v1` val (200 windows built by the old rule, so some start mid-task with no context), base rerun on the same server:
+
+| Metric | Base | v3 |
+| --- | --- | --- |
+| Turns with only valid calls, general slice (796 turns) | 98.2% | 99.4% (+1.1 [+0.1, +2.2]) |
+| Invalid calls, general slice | 1.6% | 0.6% (-1.0 [-2.0, -0.1]) |
+| Ungrounded edits, general slice (28 base edit turns) | 7.1% | 15.8% (+8.6 [-0.5, +20.0]) |
+| Output tokens per turn, general slice | 439 | 311 |
+| Cut at max tokens, general slice (820 turns) | 0 | 3 |
+| Same tool as teacher, edit slice (166 turns) | 55.4% | 63.3% (+7.8 [+2.4, +13.7]) |
+| Output tokens per turn, edit slice | 463 | 329 |
+
+The three cut-off replies (16,384 tokens of text, no call) all come on windows whose trained turn follows the system prompt and first user turn directly, a shape `sft-v3` no longer trains on or produces. The six ungrounded `v3` edits (base: two) sit on windows with zero to six context messages, where the reads that would supply tags were cut off.
+
+Runs: `data/runs/v3/` (metrics, log, checkpoints 300, 600, 959), `data/eval/replay-vllm-v3val-{base,epoch1,ck300,ck600,v3}{,-edit}`, `data/eval/replay-vllm-v1val-{base,v3}{,-edit}`. Serving the adapter on the Mac: `data/mac-lora/REPORT.md`.
+
+### Mac on-device check of v3 (2026-12-05)
+
+**Verdict: serve v3 at half strength, or 0.4 when multi-clause requests matter.** At scale 0.5 it matches base's pass rate on both suites (92/96 against 93/96 over three rounds each) and cuts output tokens by about half and wall time by about 40%. Its one known weakness is that it sometimes skips reasoning and drops part of a multi-clause request (below); scale 0.4 kept that task in 6 of 6 runs at about 30% fewer tokens than base (one round per suite, see the sweep below). At full strength it regresses live agentic runs, which replay did not predict. These are llama.cpp Q4_K_M + MTP numbers only; oMLX has short-context speed and a tool-call smoke test so far.
+
+```sh
+llama-server ... --lora data/mac-lora/gguf/lora-v3-merged-f16-s0.5.gguf   # scale baked in; the qwen4-eval command otherwise unchanged
+llama-server ... --lora-scaled data/mac-lora/gguf/lora-v3-merged-f16.gguf:0.5   # same model, runtime scale
+```
+
+The baked adapters come from `tools/lora_adapters.py`: `merge-qkv-gate` turns the stock converter's output into a GGUF llama.cpp accepts (see `data/mac-lora/REPORT.md`, Blocker 1), and `bake-scale` multiplies the GGUF `adapter.lora.alpha` or the PEFT `lora_alpha` by the scale (`data/runs/v3/ckpt-00959-s0.5` has `lora_alpha` 16 for rank 16), so every engine serves the tested strength with no scale flag. A 200-token greedy sample from the s0.5 GGUF at scale 1 matched the original at runtime scale 0.5 exactly and differed from base. The llama.cpp converter gap is [ggml-org/llama.cpp#33843](https://github.com/ggml-org/llama.cpp/issues/33843).
+
+Setup: the `qwen4-eval` llama-server (llama.cpp b12973, `Qwen4-35B-A3B-Q4_K_M` plus the MTP draft, `-c 98304 -np 1`) with the adapters converted to GGUF (`data/mac-lora/gguf/lora-{v3,epoch1}-merged-f16.gguf`, see `data/mac-lora/REPORT.md`). Every arm runs on one server process; `POST /lora-adapters` sets each adapter's scale, 0 for base. Hard suite, full harness, rounds alternating arms so arms see similar background load.
+
+| Metric, hard suite per round (12 tasks) | Base (4 rounds) | v3 scale 1 (3 rounds) | v3 scale 0.5 (3 rounds) | epoch1 scale 1 (1 round) |
+| --- | --- | --- | --- | --- |
+| Tasks passed | 47/48 | 27/36 | 35/36 | 11/12 |
+| Assistant turns | 79 | 189 | 88 (+11% [-3, +26]) | 105 |
+| Tool calls / tool errors | 84 / 7.5 | 203 / 68 | 91 / 12 | 113 / 29 |
+| Output tokens | 37.9k | 43.9k | 19.7k (-48% [-67, -30]) | 25.0k |
+| Wall time | 18.1 min | 29.1 min | 10.7 min (-41% [-63, -16]) | 19.1 min |
+| MTP draft acceptance | 45% | 51-54% | 44-48% | 47% |
+
+Intervals for scale 0.5 are 95% bootstraps over the 12 tasks of the change in per-task means against base; output tokens fell on 11 of 12 tasks, and so did wall time. Wall time compares runs made at different hours (base rounds 0-2 earlier in the day), so the time-matched base round 3 (14.3 min, between the scale 0.5 rounds at 9.6 and 6.1 min) is the cleaner reference. Decode speed was 36-53 tok/s across all arms, so wall time follows output tokens and turns.
+
+| Metric, core suite per round (20 tasks, 3 rounds each) | Base | v3 scale 0.5 |
+| --- | --- | --- |
+| Tasks passed | 58/60 | 57/60 |
+| Assistant turns | 99 | 115 (+16% [+3, +32]) |
+| Tool errors | 3.7 | 5.0 |
+| Output tokens | 20.2k | 10.4k (-49% [-54, -41]) |
+| Wall time | 7.3 min | 4.4 min (-40% [-47, -29]) |
+
+Output tokens fell on all 20 core tasks and wall time on 19. Core rounds alternated arms within one hour, so wall time is time-matched. Base's two core failures were on different tasks (`regex-validator`, `multi-edit-one-file`); all three scale 0.5 failures were `nested-indent-fix`, where it implemented "delete at zero" but not "raise KeyError when removing more than in stock", in 490-650 output tokens against base's 1.8-2.9k. Twice it reported its own check as passing; in round 2 that check never exercised the missing clause. A follow-up probe of that task, 5 runs per scale: scale 0.5 passed 4/5 (failure again at 544 tokens), scale 0.25 5/5, base 5/5. Combined, 4/8 at 0.5 against 8/8 for base (Fisher p = 0.08).
+
+| Edit-slice replay, 50 v3 val windows (78 turns) | Base | v3 scale 1 | v3 scale 0.5 |
+| --- | --- | --- | --- |
+| Turns with only valid calls | 97.4% | 97.4% (+0.0 [-5.1, +5.2]) | 97.4% (+0.0 [-5.1, +5.3]) |
+| Same tool as teacher | 59.0% | 75.6% (+16.7 [+7.2, +26.3]) | 75.6% (+16.7 [+6.9, +27.8]) |
+| Ungrounded edits | 4.2% | 0.0% | 4.5% |
+| Output tokens per turn | 357 | 308 | 343 |
+
+At 4 bits base already makes valid calls on 97.4% of these turns, so the bf16 validity gain has no room here; tool choice still moves toward the teacher's.
+
+At full strength v3 lost `hard-ini-parser` (0/3 against 2/3 in the same rounds), `hard-root-cause` and `hard-write-tests` (1/3 each), `hard-distant-bug` and `hard-perf-dedupe` (2/3 each); failing runs ran 30 to 61 turns. It imitates the teachers' process and environment: `eval` 111 times (base 9 in three rounds), `todo` 52 (base 0), and calls shaped like the training sessions' environment: 9 writes to a made-up `ssh://` host, 3 reads of `skill://` paths, 17 paths under an `agent/scratchpad` directory. The host name appears in no training window; the habit of writing to `ssh://` hosts does (623 of 4,000 windows), so the adapter learned the pattern rather than a literal. At scale 0.5 none of those environment calls appear (`todo` 7, `eval` 21 in three rounds). The adapter is intact: `llama-perplexity` on three detokenized v3 val windows gives 23.1 for base, 9.9 for v3, and 7.7 for epoch1.
+
+Teacher-forced replay scores one turn on the teacher's own history, so it cannot see how errors compound once the model follows its own trajectory. The live suites gate any adapter or scale from here on.
+
+Scale sweep (one hard round, one core round, and a 5-run `nested-indent-fix` probe per scale; scale 0.5 and base are the per-round means above):
+
+| Per round | Base | 0.35 | 0.4 | 0.5 |
+| --- | --- | --- | --- | --- |
+| Hard tasks passed | 11.75/12 | 12/12 | 12/12 | 11.7/12 |
+| Hard output tokens | 37.9k | 35.0k | 27.0k | 19.7k |
+| Hard assistant turns | 79 | 92 | 104 | 88 |
+| Core tasks passed | 19.3/20 | 19/20 | 19/20 | 19/20 |
+| Core output tokens | 20.2k | 16.4k | 13.8k | 10.4k |
+| `nested-indent-fix`, probe plus core round | 8/8 | 4/6 | 6/6 | 4/8 |
+
+Scale 0.4 is the first scale that both keeps the two-clause task (6/6) and cuts tokens (-29% hard, -32% core); 0.5 cuts the most and drops that task half the time. 0.35 sits closer to base than to 0.4 in one round each, so differences between neighbouring scales are within round-to-round noise; only the trend from 0.4 to 0.5 (fewer tokens, more skipped clauses) is consistent with the earlier rounds. Serve 0.5 for the largest savings, 0.4 when multi-clause requests matter more than tokens. Wall times for 0.35 and 0.4 are not comparable: those rounds ran while the RFT task pool's test suites were building on the same machine. The 0.35 and 0.4 GGUFs with the scale baked in are `data/mac-lora/gguf/lora-v3-merged-f16-s{0.35,0.4}.gguf`.
+
+Runs: `data/eval/mac-hard-{base-r0..r3,v3-r0..r2,v3half-r0..r2,epoch1-r0,v3s0.35-r0,v3s0.4-r0}`, `data/eval/mac-core-{base,v3half}-r{0,1,2}`, `data/eval/mac-core-v3s{0.35,0.4}-r0`, `data/eval/mac-probe-nif-s{0.5,0.4,0.35,0.25,0}`, `data/eval/replay-mac-v3val-{base,v3,v3half}-edit`; server logs, phase marks (log line offsets per arm), and the driver scripts in `data/eval/mac-logs/`.
+
+### Long context on the Mac (2026-12-05)
+
+`tools/bench_context.py llama omlx` measures prefill and decode at 4k, 16k, 32k, and 64k prompt tokens for base and the baked v3 adapter at scale 0.5, MTP on, greedy, 256 new tokens, no prompt cache, 2 rounds per cell. The prompt is public source text (llama.cpp's `gguf-py`) plus one question. Ranges are the two rounds.
+
+| Engine, arm | Prefill tok/s 4k | 16k | 32k | 64k | Decode tok/s 4k | 64k |
+| --- | --- | --- | --- | --- | --- | --- |
+| llama.cpp Q4_K_M, base | 979–1,008 | 724–781 | 521–592 | 475–629 | 68 | 36–39 |
+| llama.cpp Q4_K_M, v3 s0.5 | 675–681 | 646–648 | 623–625 | 604–607 | 42–48 | 42–46 |
+| oMLX oQ4e, base | 1,971–2,241 | 1,680–1,805 | 1,717–1,733 | 1,696–1,732 | 50–58 | 43–62 |
+| oMLX oQ4e, v3 s0.5 | 2,180–2,914 | 1,840–1,905 | 1,807–1,818 | 1,635–1,701 | 48–58 | 25–36 |
+
+- oMLX prefills about 3 times faster than llama.cpp at 32k and 64k, so it reaches the first token of a 64k prompt in about 38 s against 105 to 140 s.
+- llama.cpp prefill with the adapter is flat near 600–680 tok/s at every length, about a third below base at 4k and level with base from 32k. Its MTP draft acceptance stays at 0.46–0.57 at every length, with or without the adapter.
+- Decode varies by up to 2x between the two rounds of one cell, so it supports no arm or engine ordering. The laptop was in normal use during the run.
+
+Results: `data/mac-lora/results/context-{llama,omlx}.json` with server logs.
+
+## MTP draft head (`mtp/`)
+
+Qwen4 ships a multi-token-prediction head that llama.cpp and oMLX use as a speculative draft. `mtp/` fine-tunes that head on the model's own OMP agent outputs so its drafts agree with the trunk more often; the trunk and its output are unchanged (greedy text matched the shipped-draft runs on every replayed turn).
+
+```sh
+uv run mtp/data.py eval --out data/mtp/seqs.jsonl                                          # OMP session turns -> token sequences, split by task
+/work/venv-train/bin/python mtp/extract_h.py --out /work/mtp-h --model /models/Qwen4-35B-A3B   # on the box: frozen trunk states
+/work/venv-train/bin/python mtp/train.py train --cache /work/mtp-h --train nonexpert --out /work/mtp-runs/RUN
+/work/venv-train/bin/python mtp/train.py eval --cache /work/mtp-h --splits val,test --out RESULT.json --head HEAD
+python3 mtp/measure_live.py run llama --tag tuned --draft data/mtp/gguf/tuned/mtp-tuned-Q4_K_M.gguf   # on the Mac
+```
+
+Exact arguments are in `mtp/FEASIBILITY.md` and `mtp/MEASURE.md`. Training data: 389 OMP sessions (207 train sequences), 6 epochs on one H200 (2.24 h of box time with extraction and export); the best checkpoint is epoch 5.
+
+| Held-out agent turns | Shipped head | Tuned head |
+| --- | --- | --- |
+| Offline acceptance (122 sequences, 10 tasks) | 0.478 | 0.657 (+0.161 to +0.190, 95% CI over tasks) |
+| Offline tokens per draft round | 2.43 | 2.97 (+22%) |
+| llama.cpp b12973 live acceptance, `--spec-draft-n-max 3` (60 turns) | 0.513 | 0.754 |
+| llama.cpp decode tok/s | 53.6, 46.1 (two runs) | 57.6, 58.4 |
+| oMLX 0.8.5 tokens per verify cycle (30 turns) | 2.06 | 2.68 (+30%) |
+| oMLX decode tok/s | 55.7 | 61.4 (+10%, CI +4.9% to +16.1%) |
+
+- All of the gain is at draft steps 2 and 3; step 1 agreement does not move (0.858 vs 0.857).
+- Draft depth 3 (`--spec-draft-n-max 3`, as in every measurement above) is still the fastest with the tuned head on llama.cpp: depth 2 decodes 10% slower, depth 4 7% slower, and depth 5 12% slower, although acceptance at depth 2 is 0.836. Table in `mtp/MEASURE.md` section 3.
+- The two identical shipped runs on llama.cpp differ by 14% in speed, so the llama.cpp speedup is +7% to +27%. Acceptance is deterministic and matched to the token across reruns.
+- The val split has 5 tasks and the test split 10, and the live check replays prompts greedily; an end-to-end agent run with the tuned head is not measured.
+- A head tuned against base must be retrained against base plus a LoRA before serving them together: rerun `extract_h.py` with the merged model as `--trunk` (about 7 min), then `train.py` (about 1 h).

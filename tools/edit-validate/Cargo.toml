@@ -1,0 +1,14 @@
+[package]
+name = "edit-validate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Validates historical hashline `edit` inputs with the parser of the omp build in use.
+# The dependency is the public omp release the installed `omp` binary is built from. To build against a local omp
+# checkout instead, point `[patch]` at it from the gitignored `.cargo/config.toml` in the repo root (see README).
+[dependencies]
+omp-edit = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.1" }
+serde_json = "1"
+
+[workspace]

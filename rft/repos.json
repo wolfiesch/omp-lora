@@ -1,0 +1,12 @@
+[
+  {"name":"boltons","url":"https://github.com/mahmoud/boltons","commit":"d31d821d56c8f7756af9c30a864077f2e5855321","license":"BSD-3-Clause","split":"train","source":"boltons","tests":["tests"],"license_file":"LICENSE"},
+  {"name":"funcy","url":"https://github.com/Suor/funcy","commit":"a876c7e1cf11e7c746e91fce4632ebfa93865428","license":"BSD-3-Clause","split":"train","source":"funcy","tests":["tests"],"license_file":"LICENSE","extras":["translate_pyih.py"]},
+  {"name":"parse","url":"https://github.com/r1chardj0n3s/parse","commit":"490e86cd149d4893e21c5b8f5877adb4acf0797e","license":"MIT","split":"train","source":"parse","tests":["tests"],"license_file":"LICENSE"},
+  {"name":"python-slugify","url":"https://github.com/un33k/python-slugify","commit":"061663bad46b2b2f765a7f46c9a3fb8e3bddf288","license":"MIT","split":"train","source":"slugify","tests":["tests"],"license_file":"LICENSE","task_cap":12,"extras":["tools/legacy_reference.py","tools/check_algorithms.py","README.md"]},
+  {"name":"schema","url":"https://github.com/keleshev/schema","commit":"310a1239b62f500284ce3bd91b7dabf70467f23e","license":"MIT","split":"train","source":"schema","tests":["test_schema.py","test_mypy_use_callable.py"],"license_file":"LICENSE-MIT"},
+  {"name":"tomli","url":"https://github.com/hukkin/tomli","commit":"43a86ade8b795c6ef9b4ec53372a607cd1ed426f","license":"MIT","split":"train","source":"src/tomli","tests":["tests"],"license_file":"LICENSE","task_cap":16},
+  {"name":"toolz","url":"https://github.com/pytoolz/toolz","commit":"451af60dec590a6010e2babdbf391ea8f815122f","license":"BSD-3-Clause","split":"train","source":"toolz","tests":["toolz/tests"],"license_file":"LICENSE.txt","opts":["--deselect=toolz/tests/test_package.py::test_has_version"],"extras":["tlz"]},
+  {"name":"cachetools","url":"https://github.com/tkem/cachetools","commit":"e1d6511a04d61a819c61691965b5bbdc7511418c","license":"MIT","split":"heldout","source":"src/cachetools","tests":["tests"],"license_file":"LICENSE"},
+  {"name":"natsort","url":"https://github.com/SethMMorton/natsort","commit":"e9a3a2a307580a1f2be8c57bba50fba45789ada0","license":"MIT","split":"heldout","source":"natsort","tests":["tests"],"license_file":"LICENSE"},
+  {"name":"semver","url":"https://github.com/python-semver/python-semver","commit":"0358e494c8ce847b5ca2864fd796ae81a7b499de","license":"BSD-3-Clause","split":"heldout","source":"src/semver","tests":["tests"],"license_file":"LICENSE.txt","extras":["docs/advanced/coerce.py","docs/advanced/semverwithvprefix.py"],"pythonpath":["docs/advanced"]}
+]
