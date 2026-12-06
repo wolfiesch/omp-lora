@@ -126,6 +126,15 @@ for path in (private + '.new', '/usr/new', '/etc/new', '/new', '/dev/new', '/pro
         pass
     else:
         raise AssertionError(f'outside write succeeded: {path}')
+for path in ('/proc/sys/kernel/core_pattern', '/proc/sys/kernel/modprobe', '/proc/sysrq-trigger'):
+    try:
+        os.close(os.open(path, os.O_WRONLY))  # opening alone changes nothing
+    except OSError:
+        pass
+    else:
+        raise AssertionError(f'kernel setting writable: {path}')
+if os.path.exists('/proc/kcore'):
+    assert Path('/proc/kcore').read_bytes() == b'', 'kcore not masked'
 Path('/dev/null').write_bytes(b'discarded')
 for address in (('1.1.1.1', 443), ('127.0.0.1', other)):
     try:

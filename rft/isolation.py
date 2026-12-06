@@ -78,9 +78,13 @@ def launcher(
 # of the system directories, the Python and OMP files, and the task directory
 # (writable). Nothing else of the host exists in it: no /root, /vol, /work, /tmp,
 # other homes, or host processes. All capabilities are dropped and no_new_privs is set
-# before the command starts. The network namespace has only loopback; the model port is
-# reached through a unix socket the wrapper forwards to the host's 127.0.0.1:port.
-# Needs root (CAP_SYS_ADMIN) and socat (for a port); there is no unsandboxed fallback.
+# before the command starts. The command keeps uid 0, and procfs lets uid 0 write its
+# kernel-global files (sysctls such as kernel.core_pattern, sysrq-trigger) without any
+# capability, so those are bind-mounted read-only and the kernel-memory and keyring views
+# are masked, as container runtimes do. The network namespace has only loopback; the
+# model port is reached through a unix socket the wrapper forwards to the host's
+# 127.0.0.1:port. Needs root (CAP_SYS_ADMIN) and socat (for a port); there is no
+# unsandboxed fallback.
 
 _LINUX_ETC = (
     "passwd",
@@ -95,6 +99,18 @@ _LINUX_ETC = (
 )
 _LINUX_TOP_LINKS = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
 _RELAY_DIR = "/run/rft-relay"
+_PROC_READ_ONLY = ("bus", "fs", "irq", "sys", "sysrq-trigger")
+_PROC_MASKED = (
+    "acpi",
+    "asound",
+    "kcore",
+    "keys",
+    "latency_stats",
+    "sched_debug",
+    "scsi",
+    "timer_list",
+    "timer_stats",
+)
 
 _CLONE_NEWNS = 0x00020000
 _CLONE_NEWUTS = 0x04000000
@@ -189,6 +205,24 @@ def _bind(libc, source: str, target: str, *, read_only: bool) -> None:
         _mount(libc, None, target, None, flags)
 
 
+def _harden_proc(libc, proc: str) -> None:
+    locked = _MS_NOSUID | _MS_NODEV | _MS_NOEXEC
+    for name in _PROC_READ_ONLY:
+        path = f"{proc}/{name}"
+        if os.path.exists(path):
+            # Not recursive, so no writable submount of the source survives under it.
+            _mount(libc, path, path, None, _MS_BIND)
+            _mount(libc, None, path, None, _MS_REMOUNT | _MS_BIND | _MS_RDONLY | locked)
+    for name in _PROC_MASKED:
+        path = f"{proc}/{name}"
+        if os.path.isdir(path):
+            _mount(
+                libc, "tmpfs", path, "tmpfs", _MS_RDONLY | locked, "mode=555,size=4k"
+            )
+        elif os.path.exists(path):
+            _mount(libc, "/dev/null", path, None, _MS_BIND)
+
+
 def _loopback_up() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         request = struct.pack("16sH14x", b"lo", 0)
@@ -225,6 +259,7 @@ def _build_root(libc, spec: dict, root: str, relay: str | None) -> None:
     os.mkdir(root + "/proc")
     # Before pivot_root: the kernel only allows a proc mount while an existing one is visible.
     _mount(libc, "proc", root + "/proc", "proc", _MS_NOSUID | _MS_NODEV | _MS_NOEXEC)
+    _harden_proc(libc, root + "/proc")
     os.mkdir(root + "/dev")
     # Not sticky: opening a device with O_CREAT in a sticky world-writable dir is denied.
     _mount(
