@@ -9,9 +9,11 @@ Qwen4-35B-A3B already completes small OMP coding tasks: base passes 93 of 96 liv
 | Live hard suite, adapter at full strength | 27/36 passed (base 47/48) | same |
 | Teacher-forced replay, full strength | invalid calls 2.5% to 0.6%, output tokens per turn 439 to 301 | vLLM bf16, 726 turns of held-out sessions |
 | Training cost | 4.3 h on one H200 spot box | one epoch, 3,834 windows |
-| Public RFT adapter on 3 unseen repos | 184/240 vs 178/240 passed (+2.5 points, CI -2.1 to +7.5) | vLLM bf16, 60 held-out bug-repair tasks x 4 |
+| Public RFT adapters on 3 unseen repos, 600 s budget | base 226/240, rft-public 226/240, rft-dpo 229/240 (CIs span zero) | vLLM bf16, 60 held-out bug-repair tasks x 4, 8 agents per arm |
 | Public RFT adapter, Mac core suite | 59/60 vs 57/60 passed, every JavaScript, TypeScript, and Go run included | llama.cpp Q4_K_M, 3 rounds of 20 tasks |
-| Tuned MTP draft head | live draft acceptance 0.513 to 0.754; decode +7% to +27% (llama.cpp), +10% (oMLX) | M5 Pro 64 GB, 60 held-out agent turns |
+| Public RFT adapters, SWE-bench Verified | base 59/100, rft-public 51/100, rft-dpo 45/100 resolved (rft-dpo -14 points, CI -23 to -5) | stock OMP in official SWE-bench images, vLLM bf16, 600 s per task, 100 tasks stratified by repo and difficulty |
+| rft-dpo, Mac hard suite | 35/36 vs 36/36 passed; output tokens 0.73x, wall time 0.69x | llama.cpp Q4_K_M, 3 rounds of 12 tasks |
+| Tuned MTP draft head | live draft acceptance 0.513 to 0.747; decode +19% to +27% (llama.cpp); tokens per cycle +19% to +21%, decode unchanged within noise (oMLX) | M5 Pro 64 GB, 60 held-out agent turns; oMLX also 3 live core-suite rounds |
 
 ## 1. The pipeline
 
@@ -70,24 +72,29 @@ Section 3's diagnosis points at the fix: train on what Qwen4 itself does when it
 - **Tasks.** Ten MIT or BSD Python libraries pinned at exact commits. Each task injects one mutation the library's own test suite catches and asks the agent to fix the library without touching tests. Seven repos (213 tasks) train; three disjoint repos (60 tasks) are held out.
 - **Rollouts.** Stock OMP (the pinned release binary, default profile, fresh home per run) inside a deny-by-default macOS sandbox: the workdir is the only writable path, the network reaches only the local inference relay, and the owner's sessions are unreadable. 852 rollouts against base on one H200 passed 74.5%.
 - **Selection and training.** Keep up to two passing rollouts per task with zero tool errors, no loops, and every edit anchored to tags the run had seen; 231 windows, 1.18M trained tokens, including Qwen4's own `<think>` blocks. Two epochs took 59 minutes. Validation loss barely moved (0.3857 to 0.3786), as expected for data the model already generates.
-- **Held-out.** On the three unseen repos, 4 reps per task, the adapter passed 184 of 240 runs against base's 178. The paired difference is +2.5 points with a 95% interval of -2.1 to +7.5: no overfit to the training repos, and no measurable gain either. Almost every failure in both arms was a run cut off at the 300 s budget.
+- **Held-out.** On the three unseen repos, 4 reps per task, the adapter first passed 184 of 240 runs against base's 178 (+2.5 points, 95% interval -2.1 to +7.5), with almost every failure a run cut off at the 300 s budget under 32 concurrent agents. Rerun with a 600 s budget and 8 agents per arm, base rose to 226 of 240 and the adapter tied it exactly at 226. The first gap measured throughput under load, not skill: no overfit to the training repos, and no gain on unseen ones.
+- **Preference training.** Stage-2 DPO on the exported pass/fail pairs (120 train pairs after a 36k-token length cap, one epoch of 60 steps, beta 0.1, `rft-public` as frozen reference) raised train reward accuracy from 0.55 to 0.875 and reached 0.714 on 21 validation pairs. On the same held-out tasks `rft-dpo` passed 229 of 240: +1.25 points over both base and `rft-public`, with intervals of -0.8 to +3.8 and -1.7 to +5.0. At 94% base pass rate this task pool has little room left to show a gain.
 - **Other languages.** The training tasks are all Python. On the Mac core suite (llama.cpp Q4_K_M, 3 rounds of 20 tasks) the adapter passed 59 of 60 runs against base's 57, including every JavaScript, TypeScript, and Go run, with 7% fewer output tokens.
+- **Mac hard suite.** `rft-dpo` passed 35 of 36 hard-suite runs against base's 36, with 0.73x the output tokens (95% interval over tasks 0.63 to 0.98) and 0.69x the wall time. On small repository tasks it behaves like the half-strength SFT adapter of section 3: the same result for less work.
+- **SWE-bench Verified.** On 100 Verified tasks (stock OMP inside each official image, no internet, 600 s per task) base resolved 59, `rft-public` 51 and `rft-dpo` 45. The DPO adapter's loss of 14 points has a 95% interval of -23 to -5; `rft-public`'s 8 points span zero (-17 to +1). The adapters take fewer turns per run but end more runs at the time budget with no patch at all (base 25, `rft-public` 34, `rft-dpo` 44); wrong patches did not increase. The server never queued a request, so the timeouts are the model's.
 
-The public adapter carries no private material by construction and costs nothing in held-out pass rate. One round of rejection sampling on 213 tasks does not lift pass rate; the next steps are more rounds on the adapter's own rollouts, harder tasks where base passes less often, and preference training on the 205 pass/fail pairs already exported.
+The public adapters carry no private material by construction and cost nothing on tasks shaped like their training data. On a real-repository benchmark they cost pass rate, and the DPO round, which sharpened the preference for the shorter successful trajectory, cost the most. Single-mutation bugs in small libraries reward short, direct fixes; SWE-bench issues need longer exploration than that habit allows (an interpretation the runs suggest but did not test). The next round needs harder and more varied tasks in the pool, and SWE-bench-style issues as the gate, before any further preference training.
 
 ## 7. A better draft head instead of a second adapter
 
-Qwen4's multi-token-prediction head drafts tokens for speculative decoding in llama.cpp and oMLX; the trunk verifies them, so output is unchanged and only speed depends on the head. `mtp/` fine-tunes that head (51.5M of its 858.6M parameters, the non-expert ones) to predict the trunk's own next tokens on recorded OMP sessions, from cached trunk hidden states, in 2.24 h of H200 time.
+Qwen4's multi-token-prediction head drafts tokens for speculative decoding in llama.cpp and oMLX; the trunk verifies them, so output is unchanged and only speed depends on the head. `mtp/` fine-tunes that head (51.5M of its 858.6M parameters, the non-expert ones) to predict the trunk's own next tokens on recorded OMP sessions, from cached trunk hidden states. The published head trains on sessions scrubbed of private identifiers before tokenizing (1.42 h of H200 time); an earlier head trained on unscrubbed text carried a home path in its targets and stays private.
 
 | Held-out agent turns | Shipped head | Tuned head |
 | --- | --- | --- |
 | Offline acceptance | 0.478 | 0.657 |
-| llama.cpp live acceptance, draft depth 3 | 0.513 | 0.754 |
-| llama.cpp decode tok/s | 46 to 54 | 58 |
-| oMLX tokens per verify cycle | 2.06 | 2.68 |
-| oMLX decode tok/s | 55.7 | 61.4 |
+| llama.cpp live acceptance, draft depth 3 | 0.513 | 0.747 |
+| llama.cpp decode tok/s | 45.0 to 48.8 | 57.3 to 57.9 |
+| oMLX tokens per verify cycle | 2.07 | 2.51 |
+| oMLX decode tok/s | 60.3 | 60.5 |
+| oMLX live core suite, tokens per verify cycle | 2.20 | 2.61 |
+| oMLX live core suite, passed | 58/60 | 56/60 |
 
-All of the gain is at draft steps 2 and 3. Raising the draft depth with the better head does not help: on llama.cpp, depth 3 decodes faster than 2, 4, or 5. Unlike an adapter, the head cannot change what the agent does, so it needs no live-suite gate.
+All of the gain is at draft steps 2 and 3. Raising the draft depth with the better head does not help: on llama.cpp, depth 3 decodes faster than 2, 4, or 5. On llama.cpp the better agreement is a 19% to 27% decode speedup. On oMLX it is not yet a speedup: tokens per cycle rose 19% in a full live agent run as in replay, but decode speed swung 37 to 54 tok/s between identical rounds and the two heads did not separate. Both builds are published on Hugging Face.
 
 ## 8. Long context on the Mac
 
@@ -98,13 +105,14 @@ At 32k to 64k prompt tokens oMLX prefills about 3 times faster than llama.cpp (a
 - Teacher-forced replay is a fine filter and a poor gate. It ranks data and checkpoints cheaply, but only live multi-turn runs catch compounding errors. Gate every adapter and scale on the live suites.
 - Off-policy SFT copies the teacher's environment, not just its skill. Down-weighting the adapter is a blunt fix. Training on the model's own successful trajectories in a clean environment removes the leak (section 6), but one round of rejection sampling kept pass rate level rather than raising it.
 - A saturated benchmark hides capability changes. With base at 97%, only cost metrics can move; a harder task pool is needed to show pass-rate gains.
+- An in-distribution held-out split is not an outside benchmark. Three unseen repos of the same mutation kind said the public adapters were neutral or slightly better; SWE-bench Verified said they were worse. Gate on a benchmark whose tasks the training pool did not shape.
 - Speed work on the inference side pays without a behavior gate. A tuned draft head changes no output token, so its gain needs only a speed measurement, not a live-suite pass-rate check.
 
 ## Notes
 
-Engine scope: the live multi-turn numbers in sections 3 and the top table come from llama.cpp b12973 with `Qwen4-35B-A3B-Q4_K_M` and its MTP draft, one slot, 98,304-token context, on an M5 Pro with 64 GB, except the public RFT held-out runs (section 6), which ran stock OMP against vLLM bf16 on one H200 with 32 concurrent agents. oMLX and mlx-lm adapter results are short-context decode speed and a tool-call smoke test only. Replay numbers come from vLLM bf16 on one H200.
+Engine scope: the live multi-turn numbers in sections 3 and the top table come from llama.cpp b12973 with `Qwen4-35B-A3B-Q4_K_M` and its MTP draft, one slot, 98,304-token context, on an M5 Pro with 64 GB, except the public RFT held-out runs and SWE-bench (section 6), which ran stock OMP against vLLM bf16 on one H200: the first held-out run with 32 concurrent agents and a 300 s budget, the rerun with 8 agents per arm and 600 s, SWE-bench with 12 at a time and 600 s. oMLX and mlx-lm adapter results are short-context decode speed and a tool-call smoke test only. Replay numbers come from vLLM bf16 on one H200.
 
-The MTP head numbers replay recorded agent prompts greedily on one server process per arm, 60 turns from 10 held-out tasks; an end-to-end agent run with the tuned head was not measured.
+The MTP head numbers replay recorded agent prompts greedily on one server process per arm, 60 turns from 10 held-out tasks. The oMLX live core-suite rows come from the full OMP harness, 3 rounds of 20 tasks per head, alternating heads with a fresh server per run.
 
 Wall-time comparisons for the hard suite mix runs made at different hours; the time-matched base round gives a smaller but still clear saving (14.3 min against 6.1 to 9.6 min). Core-suite rounds alternated arms within one hour.
 

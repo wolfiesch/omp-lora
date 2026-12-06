@@ -18,8 +18,8 @@ noise) generate identical text; only acceptance and speed differ.
 
   uv run mtp/measure_live.py prepare --split test --limit 60
   python3 mtp/measure_live.py run llama --tag shipped --draft ~/tmp/qwen4-bench.mJepCp/mtp-Qwen4-35B-A3B-Q4_K_M.gguf  # the default
-  python3 mtp/measure_live.py run llama --tag tuned   --draft data/mtp/gguf/tuned/mtp-tuned-Q4_K_M.gguf
-  python3 mtp/measure_live.py compare data/mtp/live/llama-shipped.json data/mtp/live/llama-tuned.json
+  python3 mtp/measure_live.py run llama --tag scrubbed --draft data/mtp/gguf/tuned-scrubbed/mtp-tuned-Q4_K_M.gguf
+  python3 mtp/measure_live.py compare data/mtp/live/llama-shipped.json data/mtp/live/llama-scrubbed.json
 
 Results: data/mtp/live/<engine>-<tag>.json (+ .server.log). Every server is a fresh process on a free port; the
 integration owner's server (port 18090) is untouched, but both do not fit in memory at once: stop it first.

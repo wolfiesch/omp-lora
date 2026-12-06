@@ -115,12 +115,18 @@ def cmd_up(a) -> None:
     usd_h = rate(a.gpu_type, a.gpus, a.cpu, a.mem, a.disk)
     ttl_min = int(a.ttl_hours * 60)
     expires = datetime.now(timezone.utc) + timedelta(minutes=ttl_min)
+    dockerfile = DOCKERFILE
+    if a.apt:
+        # Extra packages for one box (docker.io: Daytona starts dockerd itself when the image has it).
+        extra = f"RUN apt-get update && apt-get install -y --no-install-recommends {' '.join(a.apt)} && rm -rf /var/lib/apt/lists/*\n"
+        dockerfile = DOCKERFILE.replace("ENTRYPOINT []", extra + "ENTRYPOINT []")
     body = {"name": f"omplora-{a.name}", "labels": {LABEL: "1", "role": a.name, "expires_at": expires.isoformat(timespec="seconds")},
             "cpu": a.cpu, "memory": a.mem, "disk": a.disk, "gpu": a.gpus, "gpuType": [a.gpu_type], "spot": True,
-            "autoStopInterval": 0, "autoDeleteInterval": 0, "ttlMinutes": ttl_min, "buildInfo": {"dockerfileContent": DOCKERFILE},
+            "autoStopInterval": 0, "autoDeleteInterval": 0, "ttlMinutes": ttl_min, "buildInfo": {"dockerfileContent": dockerfile},
             "volumes": [{"volumeId": volume_id(), "mountPath": "/vol"}]}
     receipt(a.name, workload=a.workload, sandbox=body["name"], gpu=f"{a.gpus}x {a.gpu_type} spot", cpu=a.cpu, mem_gb=a.mem,
-            disk_gb=a.disk, image=IMAGE, usd_per_hour_est=usd_h, ttl_minutes=ttl_min, expires_at=body["labels"]["expires_at"],
+            disk_gb=a.disk, image=IMAGE + (f" + apt {' '.join(a.apt)}" if a.apt else ""), usd_per_hour_est=usd_h,
+            ttl_minutes=ttl_min, expires_at=body["labels"]["expires_at"],
             max_usd=round(usd_h * ttl_min / 60, 2), results="volume omp-lora:/vol", created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             teardown=f"python3 tools/gpu_box.py down {a.name} (Daytona ttl auto-destroy at expiry)", state="creating")
     for attempt in range(1, 61):
@@ -199,6 +205,7 @@ def main() -> None:
     up.add_argument("--disk", type=int, default=400)
     up.add_argument("--ttl-hours", type=float, default=8)
     up.add_argument("--wait-minutes", type=float, default=30)
+    up.add_argument("--apt", nargs="+", default=[], metavar="PKG", help="extra apt packages baked into this box's image")
     up.set_defaults(fn=cmd_up)
     s = sub.add_parser("ssh")
     s.add_argument("name")
