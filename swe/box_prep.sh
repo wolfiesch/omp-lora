@@ -3,7 +3,7 @@
 # the SWE-bench runs. Idempotent; run on the box after the code is rsynced to /work/omp-lora:
 #   swe/box_prep.sh docker     # IPv4-only resolver, dockerd (Daytona did not autostart it here)
 #   swe/box_prep.sh omp        # stock OMP 19.4.5 linux-x64, sha256 checked against the release's SHA256SUMS.txt
-#   swe/box_prep.sh venv       # swebench evaluation harness in /work/venv-swe
+#   swe/box_prep.sh venv       # swebench 4.1.0 evaluation harness in /work/venv-swe4 (swe/score.py's default)
 #   swe/box_prep.sh images     # pull the official instance images of data/swe/tasks-100.json (8 at a time)
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,9 +33,9 @@ case "$step" in
     echo "omp sha256 $want"
     ;;
   venv)
-    [ -x /work/venv-swe/bin/python ] || uv venv -q /work/venv-swe --python 3.12 --python-preference only-managed
-    uv pip install -q --python /work/venv-swe/bin/python swebench
-    /work/venv-swe/bin/python -c 'import importlib.metadata as m; print("swebench", m.version("swebench"))'
+    [ -x /work/venv-swe4/bin/python ] || uv venv -q /work/venv-swe4 --python 3.12 --python-preference only-managed
+    uv pip install -q --python /work/venv-swe4/bin/python swebench==4.1.0
+    /work/venv-swe4/bin/python -c 'import importlib.metadata as m; print("swebench", m.version("swebench"))'
     ;;
   images)
     python3 -c 'import json,sys; [print(t["image"]) for t in json.load(open(sys.argv[1]))["tasks"]]' "$here/data/swe/tasks-100.json" | sort -u |

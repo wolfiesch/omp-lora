@@ -11,8 +11,9 @@ pruned-history baseline becomes the prediction. Scoring is separate (swe/score.p
     python3 swe/run_arm.py --arm smoke --serve-model qwen4-35b-a3b --only astropy__astropy-12907
 
 Output (OUT/<arm>): events/<id>.jsonl (OMP --mode json stream), patches/<id>.diff, results/<id>.json, relay.jsonl,
-load.jsonl, run.json. With --mirror DIR each finished task is copied to DIR/<arm>/ (new files only: DIR may be an
-S3-backed volume), and a run restarted with the same --mirror skips tasks already there.
+load.jsonl, run.json. With --mirror DIR each task that finishes with status ok is copied to DIR/<arm>/ (new files
+only: DIR may be an S3-backed volume, so a failed attempt is never mirrored and cannot shadow its retry), and a run
+restarted with the same --mirror skips tasks already there.
 """
 
 from __future__ import annotations
@@ -404,7 +405,7 @@ def main() -> int:
         (out / "results" / f"{task['instance_id']}.json").write_text(
             json.dumps(row, indent=1) + "\n"
         )
-        if args.mirror:
+        if args.mirror and row["status"] == "ok":
             mirror(out, args.mirror / args.arm, task["instance_id"])
         print(
             f"[{state['done']}/{len(tasks)}] {task['instance_id']} {row['status']} wall={row.get('wall_s')} turns={row.get('turns')} "
