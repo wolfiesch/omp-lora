@@ -6,19 +6,31 @@
 
     uv run tools/render_visuals.py            # every chart, rendered by the installed Google Chrome
     uv run tools/render_visuals.py --html     # also keep the HTML next to each PNG
+    uv run tools/render_visuals.py --video    # MP4s for X in dist/video/ instead: animate in, then hold
 
 Every number comes from a README results table; the source table is named beside it. The style follows
 omp.sh and Tern: black surface, Geist and Geist Mono, ink grays, and the omp magenta-to-violet gradient
 for the published adapter. Base and other comparison arms stay gray.
+
+Video mode plays CHOREOGRAPHY in the chart page, steps its paused animations frame by frame, and encodes
+the screenshots with ffmpeg: H.264 High, yuv420p BT.709, 60 fps, 1920 px wide, which X accepts as is.
+Markup hooks: .rv fades in as one block, .count counts up, .bar and .seg grow from the left, .vbar grows
+upward, and .dot-m slides from its data-from position.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import math
+import re
+import tempfile
 from pathlib import Path
 
-ASSETS = Path(__file__).resolve().parent.parent / "docs" / "assets"
+ROOT = Path(__file__).resolve().parent.parent
+ASSETS = ROOT / "docs" / "assets"
+VIDEO_DIR = ROOT / "dist" / "video"
+VIDEO_W, FPS = 1920, 60
 
 # README "Full 500/500 SWE-bench Verified" table and the paragraph under it.
 SWE500 = {
@@ -149,12 +161,12 @@ def overview() -> str:
     for i, (name, bv, mv) in enumerate(s["shards"]):
         axis = lines + (labels if i == len(s["shards"]) - 1 else "")
         shard_rows += f"""
-        <div style="display:grid;grid-template-columns:96px 1fr 120px 52px;align-items:center;gap:18px;height:50px">
+        <div class="rv" style="display:grid;grid-template-columns:96px 1fr 120px 52px;align-items:center;gap:18px;height:50px">
           <div style="font-size:15px;color:var(--dim)">{name}</div>
           <div style="position:relative;height:14px">{axis}
-            <div style="position:absolute;top:6px;height:2px;left:{x(bv)}%;width:{x(mv) - x(bv)}%;background:linear-gradient(90deg,oklch(100% 0 0/.25),#ed4abf)"></div>
+            <div class="seg" style="position:absolute;top:6px;height:2px;left:{x(bv)}%;width:{x(mv) - x(bv)}%;background:linear-gradient(90deg,oklch(100% 0 0/.25),#ed4abf)"></div>
             <div style="position:absolute;top:0;left:calc({x(bv)}% - 7px);width:14px;height:14px;border-radius:50%;background:#000;border:2px solid oklch(100% 0 0/.45)"></div>
-            <div style="position:absolute;top:0;left:calc({x(mv)}% - 7px);width:14px;height:14px;border-radius:50%;background:var(--brand);box-shadow:0 0 14px oklch(70% .24 340/.6)"></div>
+            <div class="dot-m" data-from="calc({x(bv)}% - 7px)" style="position:absolute;top:0;left:calc({x(mv)}% - 7px);width:14px;height:14px;border-radius:50%;background:var(--brand);box-shadow:0 0 14px oklch(70% .24 340/.6)"></div>
           </div>
           <div class="num" style="text-align:right"><span style="color:var(--faint)">{bv}</span> → <span style="color:var(--fg)">{mv}</span> / 100</div>
           <div class="delta">+{mv - bv}</div>
@@ -165,7 +177,7 @@ def overview() -> str:
         ratio = 100 * mv / bv
         change = 100 * (mv - bv) / bv
         cost_rows += f"""
-        <div style="display:grid;grid-template-columns:1fr 72px;column-gap:18px;row-gap:9px;align-items:center">
+        <div class="rv" style="display:grid;grid-template-columns:1fr 72px;column-gap:18px;row-gap:9px;align-items:center">
           <div style="display:flex;justify-content:space-between;align-items:baseline">
             <span style="font-size:15px;color:var(--dim)">{label}</span>
             <span class="num"><span style="color:var(--faint)">{fmt.format(bv)}</span> → <span style="color:var(--fg)">{fmt.format(mv)}</span></span>
@@ -181,7 +193,7 @@ def overview() -> str:
     for label, n, bv, mv in s["difficulty"]:
         bp, mp = pct(bv, n), pct(mv, n)
         diff_rows += f"""
-        <div style="display:grid;grid-template-columns:128px 1fr 150px;gap:18px;align-items:center">
+        <div class="rv" style="display:grid;grid-template-columns:128px 1fr 150px;gap:18px;align-items:center">
           <div><div style="font-size:15px;color:var(--dim)">{label}</div><div class="num" style="font-size:11.5px;color:var(--ghost)">{n} tasks</div></div>
           <div style="display:flex;flex-direction:column;gap:5px">
             <div class="track" style="height:7px"><div class="bar base" style="width:{bp}%"></div></div>
@@ -203,17 +215,17 @@ def overview() -> str:
   <div class="cols" style="grid-template-columns:1fr 1fr;margin-top:38px">
     <div class="col" style="padding-right:52px">
       <div class="sec"><i>01</i>Resolved</div>
-      <div style="display:flex;align-items:flex-end;gap:30px;margin-top:20px">
+      <div class="rv" style="display:flex;align-items:flex-end;gap:30px;margin-top:20px">
         <div>
-          <div class="grad" style="font-size:104px;font-weight:600;letter-spacing:-.05em;line-height:.9">{m:.1f}%</div>
+          <div class="grad count" style="font-size:104px;font-weight:600;letter-spacing:-.05em;line-height:.9">{m:.1f}%</div>
           <div class="num" style="margin-top:12px">{s["mask"][0]} / {s["mask"][1]} tasks</div>
         </div>
         <div style="padding-bottom:4px">
-          <div style="font-size:40px;font-weight:500;letter-spacing:-.04em;color:var(--faint);line-height:1">{b:.1f}%</div>
+          <div class="count" style="font-size:40px;font-weight:500;letter-spacing:-.04em;color:var(--faint);line-height:1">{b:.1f}%</div>
           <div class="num" style="margin-top:12px;color:var(--faint)">base, {s["base"][0]} / {s["base"][1]}</div>
         </div>
       </div>
-      <div style="margin-top:22px;font-size:15px;color:var(--dim);line-height:1.6">
+      <div class="rv" style="margin-top:22px;font-size:15px;color:var(--dim);line-height:1.6">
         <span style="color:var(--magenta);font-weight:600">+{s["delta_pts"]} points</span>, 95% CI +{s["ci"][0]} to +{s["ci"][1]}.
         {s["only_mask"]} tasks solved only with the adapter, {s["only_base"]} only by base.
       </div>
@@ -240,9 +252,9 @@ def bar_rows(
     for name, desc, v, text, ours in rows:
         cls = "mask" if ours else "base"
         color = "var(--fg)" if ours else "var(--dim)"
-        val = f"<span class='grad'>{text}</span>" if ours else text
+        val = f"<span class='{'grad ' if ours else ''}count'>{text}</span>"
         out += f"""
-        <div style="display:grid;grid-template-columns:{label_w}px 1fr {num_w}px;gap:22px;align-items:center">
+        <div class="rv" style="display:grid;grid-template-columns:{label_w}px 1fr {num_w}px;gap:22px;align-items:center">
           <div><div style="font-size:16px;font-weight:{600 if ours else 500};color:{color}">{name}</div>
                <div style="font-size:13px;color:var(--faint);margin-top:3px">{desc}</div></div>
           <div class="track" style="height:12px"><div class="bar {cls}" style="width:{v}%"></div></div>
@@ -253,7 +265,7 @@ def bar_rows(
 
 def stat_row(items: list[tuple[str, str]]) -> str:
     return "".join(
-        f"""<div style="flex:1;padding:0 28px;border-left:1px solid var(--rule)">
+        f"""<div class="rv" style="flex:1;padding:0 28px;border-left:1px solid var(--rule)">
               <div style="font-size:30px;font-weight:600;letter-spacing:-.03em">{big}</div>
               <div style="font-size:13.5px;color:var(--faint);margin-top:6px;line-height:1.45">{small}</div></div>"""
         for big, small in items
@@ -272,8 +284,8 @@ def mtp_plot() -> str:
         )
         color = "var(--fg)" if ours else "var(--faint)"
         return (
-            f"<div style='position:relative;width:58px;height:{plot_h * v / 100:.1f}px;border-radius:8px 8px 2px 2px;{fill}'>"
-            f"<div class='num' style='position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);color:{color}'>{v:.1f}</div></div>"
+            f"<div class='vbar' style='position:relative;width:58px;height:{plot_h * v / 100:.1f}px;border-radius:8px 8px 2px 2px;{fill}'>"
+            f"<div class='num count' style='position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);color:{color}'>{v:.1f}</div></div>"
         )
 
     bars = "".join(
@@ -289,10 +301,10 @@ def mtp_plot() -> str:
         f"<div class='num' style='position:absolute;left:-44px;bottom:{plot_h * t / 100 + 4}px;font-size:11px;color:var(--ghost)'>{t}%</div>"
         for t in (0, 25, 50, 75, 100)
     )
-    return f"""<div style="position:relative;margin:44px 0 0 44px;height:{plot_h}px">{gridlines}
+    return f"""<div class="rv" style="position:relative;margin:44px 0 0 44px;height:{plot_h}px">{gridlines}
         <div style="position:absolute;inset:0;display:flex">{bars}</div>
       </div>
-      <div style="display:flex;margin:14px 0 0 44px">{steps}</div>"""
+      <div class="rv" style="display:flex;margin:14px 0 0 44px">{steps}</div>"""
 
 
 def mtp_head() -> str:
@@ -301,7 +313,7 @@ def mtp_head() -> str:
     Live numbers are the README headline MTP row; tokens per draft round is the pipeline.md matched-head table.
     """
     metrics = "".join(
-        f"""<div style="padding:20px 0;border-top:1px solid var(--rule)">
+        f"""<div class="rv" style="padding:20px 0;border-top:1px solid var(--rule)">
               <div style="font-size:32px;font-weight:600;letter-spacing:-.03em">{big}</div>
               <div style="font-size:13.5px;color:var(--faint);margin-top:6px">{small}</div></div>"""
         for big, small in [
@@ -424,8 +436,8 @@ def social() -> str:
     <div class="eyebrow"><span class="dot"></span>omp-lora <span style="color:var(--ghost)">/</span> v3.0.0</div>
     <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
   </div>
-  <div style="margin-top:34px;display:flex;align-items:flex-end;gap:34px">
-    <div class="grad" style="font-size:128px;font-weight:600;letter-spacing:-.055em;line-height:.85">{m:.1f}%</div>
+  <div class="rv" style="margin-top:34px;display:flex;align-items:flex-end;gap:34px">
+    <div class="grad count" style="font-size:128px;font-weight:600;letter-spacing:-.055em;line-height:.85">{m:.1f}%</div>
     <div style="padding-bottom:8px">
       <h1 style="font-size:32px">SWE-bench Verified</h1>
       <div style="font-size:17px;color:var(--faint);margin-top:8px">Qwen4-35B-A3B + omp v3 LoRA, a coding-agent adapter for stock oh-my-pi</div>
@@ -447,25 +459,120 @@ CHARTS = {
 }
 
 
-async def render(keep_html: bool) -> None:
+async def render_png(browser, name: str, html: str) -> None:
+    pg = await browser.new_page(
+        device_scale_factor=2, viewport={"width": 1700, "height": 1000}
+    )
+    await pg.set_content(html, wait_until="networkidle")
+    await pg.evaluate("document.fonts.ready")
+    await pg.locator(".card").screenshot(
+        path=str(ASSETS / f"{name}.png"), omit_background=True
+    )
+    await pg.close()
+    print(f"wrote {ASSETS / f'{name}.png'}")
+
+
+# Staggered fade-up for headings and .rv blocks in document order, then bars, dots, and counters
+# start 150 ms into their block's reveal. Returns the intro length in ms; window.__seek(ms) poses it.
+CHOREOGRAPHY = """() => {
+  const ease = "cubic-bezier(.16,1,.3,1)", grow = 1100, anims = [], counters = [], at = new Map();
+  const play = (el, frames, delay, duration) => {
+    const a = el.animate(frames, { delay, duration, easing: ease, fill: "both" });
+    a.pause();
+    anims.push(a);
+    return a;
+  };
+  const startOf = (el) => {
+    for (let p = el; p; p = p.parentElement) if (at.has(p)) return at.get(p);
+    return 300;
+  };
+  const blocks = [];
+  for (const el of document.querySelectorAll(".eyebrow, h1, .sub, .legend, .sec, .rv, .foot"))
+    if (!blocks.some((b) => b.contains(el))) blocks.push(el);
+  blocks.forEach((el, i) => {
+    const delay = 200 + 60 * i;
+    at.set(el, delay + 150);
+    play(el, [{ opacity: 0, transform: "translateY(14px)", filter: "blur(6px)" }, { opacity: 1, transform: "none", filter: "blur(0)" }], delay, 800);
+  });
+  // Bars keep 40 px of room for their glow; shard segments end exactly where their sliding dot is.
+  for (const el of document.querySelectorAll(".bar"))
+    play(el, [{ clipPath: "inset(-40px 100% -40px -40px)" }, { clipPath: "inset(-40px)" }], startOf(el), grow);
+  for (const el of document.querySelectorAll(".seg"))
+    play(el, [{ clipPath: "inset(-40px 100% -40px -40px)" }, { clipPath: "inset(-40px 0px -40px -40px)" }], startOf(el), grow);
+  for (const el of document.querySelectorAll(".dot-m"))
+    play(el, [{ left: el.dataset.from }, { left: el.style.left }], startOf(el), grow);
+  document.querySelectorAll(".vbar").forEach((el, i) => {
+    at.set(el, startOf(el) + 90 * i);
+    play(el, [{ height: "0px" }, { height: el.style.height }], at.get(el), grow);
+  });
+  for (const el of document.querySelectorAll(".count")) {
+    const [, pre, num, post] = el.textContent.match(/^(\\D*)([\\d.,]+)(.*)$/s);
+    const target = parseFloat(num.replaceAll(",", "")), places = (num.split(".")[1] || "").length;
+    el.style.minWidth = `${el.getBoundingClientRect().width}px`;
+    el.style.textAlign = "right";
+    if (getComputedStyle(el).display === "inline") el.style.display = "inline-block";
+    counters.push({ el, pre, post, target, places, clock: play(el, [], startOf(el), grow) });
+  }
+  window.__seek = (t) => {
+    for (const a of anims) a.currentTime = t;
+    for (const c of counters) {
+      const v = c.target * (c.clock.effect.getComputedTiming().progress ?? 0);
+      c.el.textContent = c.pre + v.toLocaleString("en-US", { minimumFractionDigits: c.places, maximumFractionDigits: c.places }) + c.post;
+    }
+  };
+  return Math.max(...anims.map((a) => a.effect.getComputedTiming().endTime));
+}"""
+
+
+async def render_video(browser, name: str, html: str, hold: float) -> None:
+    w, h = map(int, re.search(r"\.card\{width:(\d+)px;height:(\d+)px\}", html).groups())
+    pg = await browser.new_page(
+        device_scale_factor=VIDEO_W / w, viewport={"width": w, "height": h}
+    )
+    await pg.set_content(
+        html.replace("</style>", "html,body{background:#000}</style>", 1),
+        wait_until="networkidle",
+    )
+    await pg.evaluate("document.fonts.ready")
+    intro_ms = await pg.evaluate(CHOREOGRAPHY)
+    out = VIDEO_DIR / f"{name}.mp4"
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(math.ceil((intro_ms + 250) * FPS / 1000)):
+            await pg.evaluate("t => window.__seek(t)", i * 1000 / FPS)
+            await pg.screenshot(path=f"{tmp}/{i:05d}.png")
+        # The last frame is cloned for the hold; bitrate caps keep the intro inside X's upload limits.
+        vf = (
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+            f"tpad=stop_mode=clone:stop_duration={hold}"
+        )
+        ffmpeg = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(FPS), "-i", f"{tmp}/%05d.png",
+            "-vf", vf, "-c:v", "libx264", "-preset", "slow", "-crf", "14", "-profile:v", "high",
+            "-maxrate", "20M", "-bufsize", "40M",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-movflags", "+faststart", str(out),
+        )  # fmt: skip
+        if await ffmpeg.wait():
+            raise SystemExit(f"ffmpeg failed for {out}")
+    await pg.close()
+    print(f"wrote {out} ({intro_ms / 1000:.1f} s intro + {hold:g} s hold)")
+
+
+async def render(keep_html: bool, video: bool, hold: float) -> None:
     from playwright.async_api import async_playwright
 
+    if video:
+        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as p:
         browser = await p.chromium.launch(channel="chrome")
         for name, build in CHARTS.items():
             html = build()
             if keep_html:
                 (ASSETS / f"{name}.html").write_text(html)
-            pg = await browser.new_page(
-                device_scale_factor=2, viewport={"width": 1700, "height": 1000}
-            )
-            await pg.set_content(html, wait_until="networkidle")
-            await pg.evaluate("document.fonts.ready")
-            await pg.locator(".card").screenshot(
-                path=str(ASSETS / f"{name}.png"), omit_background=True
-            )
-            await pg.close()
-            print(f"wrote {ASSETS / f'{name}.png'}")
+            if video:
+                await render_video(browser, name, html, hold)
+            else:
+                await render_png(browser, name, html)
         await browser.close()
 
 
@@ -476,4 +583,11 @@ if __name__ == "__main__":
     ap.add_argument(
         "--html", action="store_true", help="keep the rendered HTML next to each PNG"
     )
-    asyncio.run(render(ap.parse_args().html))
+    ap.add_argument(
+        "--video", action="store_true", help="write animated MP4s to dist/video/"
+    )
+    ap.add_argument(
+        "--hold", type=float, default=15, help="seconds to hold the finished card"
+    )
+    args = ap.parse_args()
+    asyncio.run(render(args.html, args.video, args.hold))
