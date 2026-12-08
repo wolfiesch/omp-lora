@@ -7,7 +7,7 @@ Coding-agent LoRA and matched MTP speculative-decoding draft head for **Qwen4-35
 [![HF MTP Draft](https://img.shields.io/badge/Hugging%20Face-omp--v3--mtp--GGUF-yellow.svg)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF)
 [![SWE-bench Verified](https://img.shields.io/badge/SWE--bench%20Verified-372%2F500%20(74.4%25)-brightgreen.svg)](#public-lora-v3-distilled-from-an-open-weight-teacher-2026-12-08)
 
-[LoRA Weights (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) · [Matched MTP Draft (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) · [Quickstart](#quickstart) · [Full Writeup](docs/writeup.md) · [SWE-bench 500/500 Results](#public-lora-v3-distilled-from-an-open-weight-teacher-2026-12-08)
+[LoRA Weights (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) · [Matched MTP Draft (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) · [SFT Dataset (HF)](https://huggingface.co/datasets/wolfiesch/omp-v3-sft-deepseek-flash) · [Quickstart](#quickstart) · [Full Writeup](docs/writeup.md) · [SWE-bench 500/500 Results](#public-lora-v3-distilled-from-an-open-weight-teacher-2026-12-08)
 
 ![Full 500/500 SWE-bench Verified and matched MTP benchmark overview](docs/assets/swe500-overview.png)
 
@@ -16,14 +16,35 @@ Coding-agent LoRA and matched MTP speculative-decoding draft head for **Qwen4-35
 Requires `llama.cpp >= b12973` (`qwen4_moe` + `draft-mtp` support). Works on Linux, Windows, and macOS:
 
 ```sh
+hf download ggml-org/Qwen4-35B-A3B-GGUF --include "Qwen4-35B-A3B-Q4_K_M-*.gguf" --local-dir .
 hf download wolfiesch/Qwen4-35B-A3B-omp-v3-lora Qwen4-35B-A3B-omp-v3-lora-f16.gguf --local-dir .
 hf download wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF Qwen4-35B-A3B-omp-v3-mtp-Q4_K_M.gguf --local-dir .
 
-llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf \
+llama-server -m Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
   --lora Qwen4-35B-A3B-omp-v3-lora-f16.gguf \
   -md Qwen4-35B-A3B-omp-v3-mtp-Q4_K_M.gguf \
-  -ngl 99 -ngld 99 --spec-type draft-mtp --spec-draft-n-max 3 --jinja
+  -c 98304 -np 1 -ngl 99 -ngld 99 --spec-type draft-mtp --spec-draft-n-max 3 --jinja
 ```
+
+<details>
+<summary>Connect stock <code>omp</code> (<code>~/.omp/agent/models.yml</code>)</summary>
+
+```yaml
+providers:
+  local-qwen4:
+    baseUrl: http://127.0.0.1:8080/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: qwen4-35b-a3b
+        name: Qwen4 35B-A3B (omp-v3 + MTP)
+        reasoning: true
+        input: [text]
+        contextWindow: 98304
+        maxTokens: 16384
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+```
+</details>
 
 For full-precision **vLLM** serving without `--enable-lora` overhead, merge the PEFT adapter into bf16 base weights first with `python3 tools/merge_lora.py --base Qwen/Qwen4-35B-A3B --adapter <peft-dir> --out <merged-dir>`.
 
