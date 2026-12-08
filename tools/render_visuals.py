@@ -232,14 +232,14 @@ def overview() -> str:
     return page(body, 1600, 840)
 
 
-def ablation_rows(label_w: int = 300) -> str:
+def ablation_rows() -> str:
     rows = ""
     for name, desc, v, ours in ABLATION:
         cls = "mask" if ours else "base"
         color = "var(--fg)" if ours else "var(--dim)"
         val = f"<span class='grad'>{v}</span>" if ours else f"{v}"
         rows += f"""
-        <div style="display:grid;grid-template-columns:{label_w}px 1fr 64px;gap:22px;align-items:center">
+        <div style="display:grid;grid-template-columns:380px 1fr 64px;gap:22px;align-items:center">
           <div><div style="font-size:16px;font-weight:{600 if ours else 500};color:{color}">{name}</div>
                <div style="font-size:13px;color:var(--faint);margin-top:3px">{desc}</div></div>
           <div class="track" style="height:12px"><div class="bar {cls}" style="width:{v}%"></div></div>
@@ -248,17 +248,18 @@ def ablation_rows(label_w: int = 300) -> str:
     return rows
 
 
-def stat_row(items: list[tuple[str, str]], pad: int = 22) -> str:
+def stat_row(items: list[tuple[str, str]]) -> str:
     return "".join(
-        f"""<div style="flex:1;padding:0 {pad}px;border-left:1px solid var(--rule)">
+        f"""<div style="flex:1;padding:0 28px;border-left:1px solid var(--rule)">
               <div style="font-size:30px;font-weight:600;letter-spacing:-.03em">{big}</div>
               <div style="font-size:13.5px;color:var(--faint);margin-top:6px;line-height:1.45">{small}</div></div>"""
         for big, small in items
     )
 
 
-def mtp_plot(plot_h: int = 280) -> str:
+def mtp_plot() -> str:
     """Per-step draft agreement, shipped against matched head, on a 0-100% axis."""
+    plot_h = 300  # pixels for 100% agreement
 
     def column(v: float, ours: bool) -> str:
         fill = (
@@ -289,50 +290,6 @@ def mtp_plot(plot_h: int = 280) -> str:
         <div style="position:absolute;inset:0;display:flex">{bars}</div>
       </div>
       <div style="display:flex;margin:14px 0 0 44px">{steps}</div>"""
-
-
-def ablation_mtp() -> str:
-    abl_rows = ablation_rows()
-
-    stats = stat_row(
-        [
-            (
-                "<span style='color:var(--faint);font-weight:500'>0.51</span> → <span class='grad'>0.75</span>",
-                "live draft acceptance",
-            ),
-            ("<span class='grad'>+24%</span>", "decode tokens per second"),
-            ("60 / 60", "replies identical to no-draft decoding"),
-        ]
-    )
-
-    body = f"""
-<div class="card"><div class="inner" style="padding:52px 60px 34px">
-  <div style="display:flex;justify-content:space-between;align-items:flex-end">
-    <div>
-      <div class="eyebrow"><span class="dot"></span>omp-lora v3 <span style="color:var(--ghost)">/</span> why it works</div>
-      <h1 style="font-size:40px;margin-top:16px">Mask the teacher's reasoning. <span class="grad">Match the draft head.</span></h1>
-    </div>
-    <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
-  </div>
-  <div class="cols" style="grid-template-columns:1.05fr 1fr;margin-top:40px">
-    <div class="col" style="padding-right:52px">
-      <div class="sec"><i>01</i>Training data · resolved of 100 SWE-bench Verified tasks</div>
-      <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{abl_rows}</div>
-      <div style="margin-top:auto;font-size:15px;color:var(--dim);line-height:1.6">
-        Masking the teacher's reasoning beats training on it by
-        <span style="color:var(--magenta);font-weight:600">8 points</span> (95% CI +1 to +16)
-        and runs faster: 188 s against 231 s mean wall time.
-      </div>
-    </div>
-    <div class="col" style="padding-left:52px">
-      <div class="sec"><i>02</i>MTP draft agreement by step · 148 held-out sequences</div>
-      {mtp_plot()}
-      <div style="display:flex;margin-top:auto;margin-left:-22px">{stats}</div>
-    </div>
-  </div>
-  <div class="foot" style="margin-top:26px"><span>Merged bf16, stock oh-my-pi 19.4.5 · MTP live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns, A-B-A</span><span>omp-lora</span></div>
-</div></div>"""
-    return page(body, 1600, 760)
 
 
 def mtp_head() -> str:
@@ -372,7 +329,7 @@ def mtp_head() -> str:
   <div class="cols" style="grid-template-columns:1.1fr 1fr;margin-top:40px">
     <div class="col" style="padding-right:52px">
       <div class="sec"><i>01</i>Draft agreement by step · 148 held-out sequences</div>
-      {mtp_plot(300)}
+      {mtp_plot()}
     </div>
     <div class="col" style="padding-left:52px">
       <div class="sec"><i>02</i>Results · live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns</div>
@@ -404,8 +361,7 @@ def masking_ablation() -> str:
                 f"<span style='color:var(--faint);font-weight:500'>{b:.1f}%</span> → <span class='grad'>{m:.1f}%</span>",
                 "all 500 SWE-bench Verified tasks, base to v3t-mask",
             ),
-        ],
-        pad=28,
+        ]
     )
     body = f"""
 <div class="card"><div class="inner" style="padding:52px 60px 34px">
@@ -417,7 +373,7 @@ def masking_ablation() -> str:
     <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
   </div>
   <div class="sec" style="margin-top:40px"><i>01</i>Training data · resolved of 100 SWE-bench Verified tasks</div>
-  <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{ablation_rows(380)}</div>
+  <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{ablation_rows()}</div>
   <div style="display:flex;margin-top:auto;margin-left:-28px">{stats}</div>
   <div class="foot" style="margin-top:30px"><span>v3t arms: Qwen4-35B-A3B LoRA trained on this dataset · merged bf16, stock oh-my-pi 19.4.5, 600 s per task</span><span>omp-lora</span></div>
 </div></div>"""
@@ -470,7 +426,6 @@ def social() -> str:
 
 CHARTS = {
     "swe500-overview": overview,
-    "ablation-and-mtp": ablation_mtp,
     "masking-ablation": masking_ablation,
     "mtp-head": mtp_head,
     "social-preview": social,
