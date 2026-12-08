@@ -63,7 +63,7 @@ def available_agents(task_tool: dict) -> list[str]:
     if enum:
         return list(enum)
     section = task_tool.get("description", "").split("# Available Agents", 1)[-1]
-    return re.findall(r"^- `([\w.-]+)`", section, re.M)
+    return re.findall(r"^- `([\w.-]+)`", section, re.MULTILINE)
 
 
 def scripted_reply(body: dict) -> tuple[str | None, list[dict]]:
@@ -229,7 +229,7 @@ def capture(args):
             cmd = ["omp", "--profile", CAPTURE_PROFILE, "--model", f"{PROVIDER}/{MODEL}", *OMP_FLAGS,
                    "--cwd", str(cwd), "--session-dir", str(sess_dir), "--max-time", "300",
                    "Spawn one subagent of every available type."]
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, check=False)
             if proc.returncode:
                 print(proc.stderr[-2000:], file=sys.stderr)
         finally:
