@@ -4,7 +4,7 @@
 # ///
 """Render the README and model-card charts in docs/assets/ from the numbers below.
 
-    uv run tools/render_visuals.py            # all three PNGs, rendered by the installed Google Chrome
+    uv run tools/render_visuals.py            # every chart, rendered by the installed Google Chrome
     uv run tools/render_visuals.py --html     # also keep the HTML next to each PNG
 
 Every number comes from a README results table; the source table is named beside it. The style follows
@@ -232,19 +232,33 @@ def overview() -> str:
     return page(body, 1600, 840)
 
 
-def ablation_mtp() -> str:
-    abl_rows = ""
+def ablation_rows(label_w: int = 300) -> str:
+    rows = ""
     for name, desc, v, ours in ABLATION:
         cls = "mask" if ours else "base"
         color = "var(--fg)" if ours else "var(--dim)"
         val = f"<span class='grad'>{v}</span>" if ours else f"{v}"
-        abl_rows += f"""
-        <div style="display:grid;grid-template-columns:300px 1fr 64px;gap:22px;align-items:center">
+        rows += f"""
+        <div style="display:grid;grid-template-columns:{label_w}px 1fr 64px;gap:22px;align-items:center">
           <div><div style="font-size:16px;font-weight:{600 if ours else 500};color:{color}">{name}</div>
                <div style="font-size:13px;color:var(--faint);margin-top:3px">{desc}</div></div>
           <div class="track" style="height:12px"><div class="bar {cls}" style="width:{v}%"></div></div>
           <div style="font-size:26px;font-weight:600;letter-spacing:-.03em;text-align:right;color:{color}">{val}</div>
         </div>"""
+    return rows
+
+
+def stat_row(items: list[tuple[str, str]], pad: int = 22) -> str:
+    return "".join(
+        f"""<div style="flex:1;padding:0 {pad}px;border-left:1px solid var(--rule)">
+              <div style="font-size:30px;font-weight:600;letter-spacing:-.03em">{big}</div>
+              <div style="font-size:13.5px;color:var(--faint);margin-top:6px;line-height:1.45">{small}</div></div>"""
+        for big, small in items
+    )
+
+
+def ablation_mtp() -> str:
+    abl_rows = ablation_rows()
 
     plot_h = 280  # pixels for 0-100% agreement
 
@@ -274,11 +288,8 @@ def ablation_mtp() -> str:
         for t in (0, 25, 50, 75, 100)
     )
 
-    stats = "".join(
-        f"""<div style="flex:1;padding:0 22px;border-left:1px solid var(--rule)">
-              <div style="font-size:30px;font-weight:600;letter-spacing:-.03em">{big}</div>
-              <div style="font-size:13.5px;color:var(--faint);margin-top:6px;line-height:1.45">{small}</div></div>"""
-        for big, small in [
+    stats = stat_row(
+        [
             (
                 "<span style='color:var(--faint);font-weight:500'>0.51</span> → <span class='grad'>0.75</span>",
                 "live draft acceptance",
@@ -319,6 +330,46 @@ def ablation_mtp() -> str:
   <div class="foot" style="margin-top:26px"><span>Merged bf16, stock oh-my-pi 19.4.5 · MTP live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns, A-B-A</span><span>omp-lora</span></div>
 </div></div>"""
     return page(body, 1600, 760)
+
+
+def masking_ablation() -> str:
+    """Dataset-card chart: the training-data ablation alone, without the MTP head.
+
+    Wall times are the README v3t 100-task table's "Mean turns / mean wall" row.
+    """
+    b, m = pct(*SWE500["base"]), pct(*SWE500["mask"])
+    stats = stat_row(
+        [
+            (
+                "<span class='grad'>+8 pts</span>",
+                "masked over trained reasoning, 95% CI +1 to +16",
+            ),
+            (
+                "<span style='color:var(--faint);font-weight:500'>231 s</span> → <span class='grad'>188 s</span>",
+                "mean wall time per task, v3t-think to v3t-mask",
+            ),
+            (
+                f"<span style='color:var(--faint);font-weight:500'>{b:.1f}%</span> → <span class='grad'>{m:.1f}%</span>",
+                "all 500 SWE-bench Verified tasks, base to v3t-mask",
+            ),
+        ],
+        pad=28,
+    )
+    body = f"""
+<div class="card"><div class="inner" style="padding:52px 60px 34px">
+  <div style="display:flex;justify-content:space-between;align-items:flex-end">
+    <div>
+      <div class="eyebrow"><span class="dot"></span>omp-v3-sft-deepseek-flash <span style="color:var(--ghost)">/</span> training ablation</div>
+      <h1 style="font-size:40px;margin-top:16px">Train the teacher's actions. <span class="grad">Mask its reasoning.</span></h1>
+    </div>
+    <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
+  </div>
+  <div class="sec" style="margin-top:40px"><i>01</i>Training data · resolved of 100 SWE-bench Verified tasks</div>
+  <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{ablation_rows(380)}</div>
+  <div style="display:flex;margin-top:auto;margin-left:-28px">{stats}</div>
+  <div class="foot" style="margin-top:30px"><span>v3t arms: Qwen4-35B-A3B LoRA trained on this dataset · merged bf16, stock oh-my-pi 19.4.5, 600 s per task</span><span>omp-lora</span></div>
+</div></div>"""
+    return page(body, 1600, 720)
 
 
 def social() -> str:
@@ -368,6 +419,7 @@ def social() -> str:
 CHARTS = {
     "swe500-overview": overview,
     "ablation-and-mtp": ablation_mtp,
+    "masking-ablation": masking_ablation,
     "social-preview": social,
 }
 
