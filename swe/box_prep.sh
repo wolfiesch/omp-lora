@@ -4,11 +4,12 @@
 #   swe/box_prep.sh docker     # IPv4-only resolver, dockerd (Daytona did not autostart it here)
 #   swe/box_prep.sh omp        # stock OMP 19.4.5 linux-x64, sha256 checked against the release's SHA256SUMS.txt
 #   swe/box_prep.sh venv       # swebench 4.1.0 evaluation harness in /work/venv-swe4 (swe/score.py's default)
-#   swe/box_prep.sh images     # pull the official instance images of data/swe/tasks-100.json (8 at a time)
+#   swe/box_prep.sh images [TASKS]   # pull every image TASKS names (default data/swe/tasks-100.json; the SWE-smith
+#                                    # pool is data/smith/tasks.json), 8 at a time
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 OMP_TAG=v19.4.5
-step=${1:?docker|omp|venv|images}
+step=${1:?docker|omp|venv|images [TASKS]}
 
 case "$step" in
   docker)
@@ -38,9 +39,10 @@ case "$step" in
     /work/venv-swe4/bin/python -c 'import importlib.metadata as m; print("swebench", m.version("swebench"))'
     ;;
   images)
-    python3 -c 'import json,sys; [print(t["image"]) for t in json.load(open(sys.argv[1]))["tasks"]]' "$here/data/swe/tasks-100.json" | sort -u |
-      xargs -P 8 -I{} sh -c 'docker image inspect {} >/dev/null 2>&1 || docker pull -q {} >/dev/null || echo "PULL FAILED {}"'
-    echo "images: $(docker images --format '{{.Repository}}' | grep -c sweb.eval) present"
+    tasks=${2:-$here/data/swe/tasks-100.json}
+    python3 -c 'import json,sys; [print(t["image"]) for t in json.load(open(sys.argv[1]))["tasks"]]' "$tasks" | sort -u > /tmp/box-images.txt
+    xargs -P 8 -I{} sh -c 'docker image inspect {} >/dev/null 2>&1 || docker pull -q {} >/dev/null || echo "PULL FAILED {}"' < /tmp/box-images.txt
+    echo "images: $(xargs -I{} sh -c 'docker image inspect {} >/dev/null 2>&1 && echo {}' < /tmp/box-images.txt | wc -l)/$(wc -l < /tmp/box-images.txt) present"
     ;;
   *) echo "unknown step $step" >&2; exit 2 ;;
 esac

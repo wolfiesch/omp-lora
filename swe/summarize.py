@@ -11,11 +11,15 @@ resolve rate and its 95% percentile interval, plus the discordant-pair counts.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import random
+import re
 import statistics
 from collections import defaultdict
 from pathlib import Path
+
+XML_LEAK = re.compile(r"<function=|</tool_call>")
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -31,6 +35,31 @@ def quantile(values: list[float], q: float) -> float | None:
         return None
     s = sorted(values)
     return s[min(len(s) - 1, int(q * len(s)))]
+
+
+def has_xml_leak(events_dir: Path, iid: str) -> bool:
+    plain = events_dir / f"{iid}.jsonl"
+    gz = events_dir / f"{iid}.jsonl.gz"
+    if plain.exists():
+        fh = plain.open("r", encoding="utf-8")
+    elif gz.exists():
+        fh = gzip.open(gz, "rt", encoding="utf-8")
+    else:
+        return False
+    with fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev.get("type") != "message_end":
+                continue
+            m = ev.get("message") or {}
+            if m.get("role") != "assistant":
+                continue
+            for b in m.get("content") or []:
+                if b.get("type") == "text" and XML_LEAK.search(b.get("text") or ""):
+                    return True
+    return False
 
 
 def arm_summary(arm_dir: Path, tasks: list[dict], gold_bad: set[str]) -> tuple[dict, dict[str, bool]]:
@@ -61,6 +90,10 @@ def arm_summary(arm_dir: Path, tasks: list[dict], gold_bad: set[str]) -> tuple[d
         return round(statistics.fmean(vals), 2) if vals else None
 
     patched = [r for r in ok if not r["empty_patch"]]
+    events_dir = arm_dir / "events"
+    xml_leak_tasks = sum(
+        has_xml_leak(events_dir, t["instance_id"]) for t in tasks
+    )
     summary = {
         "n_tasks": len(tasks),
         "resolved": sum(resolved.values()),
@@ -68,6 +101,20 @@ def arm_summary(arm_dir: Path, tasks: list[dict], gold_bad: set[str]) -> tuple[d
         "resolved_excl_gold_unresolvable": sum(v for i, v in resolved.items() if i not in gold_bad),
         "n_excl_gold_unresolvable": len(tasks) - len(gold_bad),
         "empty_patch": sum(r["empty_patch"] for r in ok),
+        "empty_patch_non_timeout": sum(
+            bool(r.get("empty_patch")) and not bool(r.get("timed_out")) for r in ok
+        ),
+        "xml_leak_tasks": xml_leak_tasks,
+        "resolved_le_30k_tok": sum(
+            1
+            for i, r in rows.items()
+            if resolved[i] and (r.get("output_tokens") or 0) <= 30000
+        ),
+        "resolved_le_50k_tok": sum(
+            1
+            for i, r in rows.items()
+            if resolved[i] and (r.get("output_tokens") or 0) <= 50000
+        ),
         "timed_out": sum(bool(r.get("timed_out")) for r in ok),
         "timed_out_with_patch": sum(
             bool(r.get("timed_out")) and not r["empty_patch"] for r in ok
@@ -113,6 +160,13 @@ def arm_summary(arm_dir: Path, tasks: list[dict], gold_bad: set[str]) -> tuple[d
             and r["path"].endswith("completions")
             and r["dur_s"] is not None
         ]
+        comp_rows = [
+            r
+            for r in relay
+            if r["path"].endswith("completions") and r.get("dur_s") is not None
+        ]
+        tot_dur = sum(r["dur_s"] for r in comp_rows)
+        tot_tok = sum(r.get("output_tokens") or 0 for r in ok)
         summary["relay"] = {
             "requests": len(relay),
             "non_200": sum(r["status"] != 200 for r in relay),
@@ -122,6 +176,7 @@ def arm_summary(arm_dir: Path, tasks: list[dict], gold_bad: set[str]) -> tuple[d
             "ttfb_s_p95": quantile(
                 [r["ttfb_s"] for r in relay if r["ttfb_s"] is not None], 0.95
             ),
+            "decode_tok_per_s": round(tot_tok / tot_dur, 1) if tot_dur else None,
         }
     return summary, resolved
 
@@ -200,9 +255,11 @@ def main() -> int:
     }
     (args.dir / "summary.json").write_text(json.dumps(out, indent=1) + "\n")
     for arm, s in arms.items():
+        tps = (s.get("relay") or {}).get("decode_tok_per_s")
         print(
-            f"{arm}: resolved {s['resolved']}/{s['n_tasks']}  empty {s['empty_patch']}  timeout {s['timed_out']}  errors {s['task_errors']}  "
-            f"wall {s['mean_wall_s']}s  turns {s['mean_turns']}"
+            f"{arm}: resolved {s['resolved']}/{s['n_tasks']}  empty {s['empty_patch']} (xml_leak {s['xml_leak_tasks']})  "
+            f"timeout {s['timed_out']}  errors {s['task_errors']}  wall {s['mean_wall_s']}s  turns {s['mean_turns']}  "
+            f"tok/s {tps}"
         )
     for k, v in compare.items():
         print(

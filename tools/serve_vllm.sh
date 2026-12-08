@@ -19,8 +19,11 @@ if [ -n "$adapter" ]; then
 fi
 export VLLM_USE_RUST_FRONTEND=1
 # Loopback only: reach it through an SSH tunnel; the SWE-bench containers reach it only through swe/relay.py.
-exec vllm serve /models/Qwen4-35B-A3B --served-model-name qwen4-35b-a3b --host 127.0.0.1 --port 8000 \
-  --trust-remote-code --enable-prefix-caching --max-model-len 65536 --disable-flashinfer-autotune \
+MODEL_PATH=${MODEL_PATH:-/models/Qwen4-35B-A3B}
+SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b}
+MAX_LEN=${MAX_LEN:-65536}   # 98304 matches the Mac llama-server context for eval/run.py suites
+exec vllm serve "$MODEL_PATH" --served-model-name "$SERVED_NAME" --host 127.0.0.1 --port 8000 \
+  --trust-remote-code --enable-prefix-caching --max-model-len "$MAX_LEN" --disable-flashinfer-autotune \
   --kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8 \
   --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 --language-model-only \
   "${lora[@]}"
