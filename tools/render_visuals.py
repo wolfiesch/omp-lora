@@ -232,20 +232,23 @@ def overview() -> str:
     return page(body, 1600, 840)
 
 
-def ablation_rows() -> str:
-    rows = ""
-    for name, desc, v, ours in ABLATION:
+def bar_rows(
+    rows: list[tuple[str, str, float, str, bool]], label_w: int, num_w: int
+) -> str:
+    """Labeled horizontal bars on a 0-100 scale: (name, description, value, value text, published)."""
+    out = ""
+    for name, desc, v, text, ours in rows:
         cls = "mask" if ours else "base"
         color = "var(--fg)" if ours else "var(--dim)"
-        val = f"<span class='grad'>{v}</span>" if ours else f"{v}"
-        rows += f"""
-        <div style="display:grid;grid-template-columns:380px 1fr 64px;gap:22px;align-items:center">
+        val = f"<span class='grad'>{text}</span>" if ours else text
+        out += f"""
+        <div style="display:grid;grid-template-columns:{label_w}px 1fr {num_w}px;gap:22px;align-items:center">
           <div><div style="font-size:16px;font-weight:{600 if ours else 500};color:{color}">{name}</div>
                <div style="font-size:13px;color:var(--faint);margin-top:3px">{desc}</div></div>
           <div class="track" style="height:12px"><div class="bar {cls}" style="width:{v}%"></div></div>
           <div style="font-size:26px;font-weight:600;letter-spacing:-.03em;text-align:right;color:{color}">{val}</div>
         </div>"""
-    return rows
+    return out
 
 
 def stat_row(items: list[tuple[str, str]]) -> str:
@@ -373,7 +376,7 @@ def masking_ablation() -> str:
     <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
   </div>
   <div class="sec" style="margin-top:40px"><i>01</i>Training data · resolved of 100 SWE-bench Verified tasks</div>
-  <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{ablation_rows()}</div>
+  <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{bar_rows([(n, d, v, str(v), o) for n, d, v, o in ABLATION], 380, 64)}</div>
   <div style="display:flex;margin-top:auto;margin-left:-28px">{stats}</div>
   <div class="foot" style="margin-top:30px"><span>v3t arms: Qwen4-35B-A3B LoRA trained on this dataset · merged bf16, stock oh-my-pi 19.4.5, 600 s per task</span><span>omp-lora</span></div>
 </div></div>"""
@@ -383,43 +386,55 @@ def masking_ablation() -> str:
 def social() -> str:
     s = SWE500
     m, b = pct(*s["mask"]), pct(*s["base"])
-    stats = "".join(
-        f"""<div style="flex:1;padding:0 28px;border-left:1px solid var(--rule)">
-              <div style="font-size:40px;font-weight:600;letter-spacing:-.04em" class="{cls}">{big}</div>
-              <div style="font-size:15px;color:var(--faint);margin-top:8px;line-height:1.4">{small}</div></div>"""
-        for big, small, cls in [
+    _, tok_base, tok_mask, _ = s["cost"][0]
+    rows = bar_rows(
+        [
+            ("Base, no adapter", "Qwen4-35B-A3B, fused bf16", b, f"{b:.1f}%", False),
             (
-                f"+{s['delta_pts']} pts",
-                f"over base, 95% CI +{s['ci'][0]} to +{s['ci'][1]}",
-                "grad",
+                "v3t-mask",
+                "Teacher actions trained, reasoning masked",
+                m,
+                f"{m:.1f}%",
+                True,
             ),
-            ("−60%", "output tokens per task", ""),
-            ("+24%", "decode speed with the matched MTP head", ""),
+        ],
+        300,
+        96,
+    )
+    # Decode speeds are the README headline MTP row.
+    stats = stat_row(
+        [
+            (
+                f"<span class='grad'>+{s['delta_pts']} pts</span>",
+                f"over base, 95% CI +{s['ci'][0]} to +{s['ci'][1]}",
+            ),
+            (
+                f"<span style='color:var(--faint);font-weight:500'>{tok_base / 1000:.1f}k</span> → <span class='grad'>{tok_mask / 1000:.1f}k</span>",
+                f"output tokens per task, −{100 * (1 - tok_mask / tok_base):.0f}%",
+            ),
+            (
+                "<span style='color:var(--faint);font-weight:500'>41.4</span> → <span class='grad'>51.5 tok/s</span>",
+                "decode with the matched MTP head, +24%",
+            ),
         ]
     )
     body = f"""
-<div class="card"><div class="inner" style="padding:56px 64px 44px">
-  <div style="display:flex;justify-content:space-between">
+<div class="card"><div class="inner" style="padding:48px 60px 30px">
+  <div style="display:flex;justify-content:space-between;align-items:center">
     <div class="eyebrow"><span class="dot"></span>omp-lora <span style="color:var(--ghost)">/</span> v3.0.0</div>
-    <div class="eyebrow">LoRA · MTP draft head · GGUF · PEFT</div>
+    <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
   </div>
-  <div style="margin-top:46px;display:flex;align-items:flex-end;gap:34px">
-    <div class="grad" style="font-size:150px;font-weight:600;letter-spacing:-.055em;line-height:.85">{m:.1f}%</div>
-    <div style="padding-bottom:10px">
-      <div style="font-size:30px;font-weight:600;letter-spacing:-.025em">SWE-bench Verified</div>
-      <div style="font-size:17px;color:var(--faint);margin-top:6px">all 500 tasks · base {b:.1f}%</div>
+  <div style="margin-top:34px;display:flex;align-items:flex-end;gap:34px">
+    <div class="grad" style="font-size:128px;font-weight:600;letter-spacing:-.055em;line-height:.85">{m:.1f}%</div>
+    <div style="padding-bottom:8px">
+      <h1 style="font-size:32px">SWE-bench Verified</h1>
+      <div style="font-size:17px;color:var(--faint);margin-top:8px">Qwen4-35B-A3B + omp v3 LoRA, a coding-agent adapter for stock oh-my-pi</div>
     </div>
   </div>
-  <h1 style="font-size:28px;font-weight:500;margin-top:30px;color:var(--dim)">Qwen4-35B-A3B + omp v3 LoRA, a coding-agent adapter for stock oh-my-pi</h1>
-  <div style="display:grid;grid-template-columns:110px 1fr 70px;gap:8px 18px;align-items:center;margin-top:34px;max-width:860px">
-    <div class="num" style="color:var(--faint)">base</div>
-    <div class="track"><div class="bar base" style="width:{b}%"></div></div>
-    <div class="num" style="color:var(--faint);text-align:right">{b:.1f}%</div>
-    <div class="num" style="color:var(--fg)">v3t-mask</div>
-    <div class="track"><div class="bar mask" style="width:{m}%"></div></div>
-    <div class="num" style="color:var(--fg);text-align:right">{m:.1f}%</div>
-  </div>
+  <div class="sec" style="margin-top:38px"><i>01</i>Resolved of all 500 tasks · merged bf16, 600 s per task</div>
+  <div style="display:flex;flex-direction:column;gap:18px;margin-top:22px">{rows}</div>
   <div style="display:flex;margin-top:auto;margin-left:-28px">{stats}</div>
+  <div class="foot" style="margin-top:24px"><span>Stock oh-my-pi 19.4.5 · MTP live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns</span><span>omp-lora</span></div>
 </div></div>"""
     return page(body, 1280, 640)
 
