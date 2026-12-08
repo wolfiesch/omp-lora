@@ -29,6 +29,9 @@ Training data and an agentic eval for a LoRA that teaches a local model (first t
 | `privacy.example.json` | Placeholder privacy config; copy to the gitignored `privacy.local.json` |
 | `rft/pool.py`, `rft/repos.json` | Public bug-repair task pool: pinned open-source Python repos, injected mutations caught by their own tests, train and held-out repos |
 | `rft/rollout.py`, `rft/isolation.py` | Runs stock OMP on pool tasks in an isolated home against an OpenAI-compatible server and grades each run with the pinned suite |
+| `rft/verify_heldout.py`, `rft/compare_arms.py` | Check that held-out tasks reproduce on a new host; compare rollout arms with paired per-task bootstrap intervals |
+| `train/dpo_pairs.py`, `train/dpo.py` | Encode the exported pass/fail pairs; sigmoid DPO on top of a LoRA adapter with a cached frozen reference |
+| `swe/` | SWE-bench Verified on a GPU box: seeded 100-task sample, stock OMP per task in the official image behind a model-only relay, `swebench` scoring, summary |
 | `rft/export.py` | Keeps the leanest passing, grounded, error-free rollouts per task as SFT windows, pairs them with failed ones for DPO |
 | `mtp/` | Fine-tunes Qwen4's MTP draft head on the model's own OMP outputs and exports it to llama.cpp GGUF and oMLX; `mtp/FEASIBILITY.md` (method, results), `mtp/MEASURE.md` (Mac measurement) |
 | `tools/bench_context.py` | Prefill and decode at 4k to 64k prompt tokens on llama.cpp and oMLX, base vs adapter |
@@ -240,6 +243,157 @@ PATH="$STOCK_OMP_DIR:$PATH" python -m rft.rollout --split heldout --base-url ...
 
   The paired per-task difference is +2.5 points (95% bootstrap CI over tasks -2.1 to +7.5), so the adapter does not overfit the seven training repos and does not measurably help on three unseen ones. On tasks both arms solved, the adapter's passing runs use 0.93x the output tokens (CI 0.84 to 1.05, 51 tasks). Nearly every failure is a run that hit the time budget, under 32 concurrent agents on one H200; `rollout.py` now labels those `hit the 300s time budget` instead of `OMP failed`. ckpt-00057 (epoch 1, val loss 0.3787 against 0.3786) was not evaluated, since ckpt-00114 shows no held-out regression. Outputs: `data/rft/rollouts/heldout-{base,lora}`.
 - **Mac regression check, other languages (2026-12-06).** The training tasks are all Python, so the core suite (20 tasks including `js-bug`, `ts-bun-bug`, `go-bug`) ran on the Mac with `lora-rft-public-merged-f16.gguf` (ckpt-00114, converted and `merge-qkv-gate`d as in `data/mac-lora/REPORT.md`) on one llama-server, 3 rounds alternating adapter scale 0 and 1. Base passed 57 of 60 runs and the adapter 59 of 60; both passed all 9 JS, TypeScript, and Go runs. Totals over 60 runs: turns 308 vs 318, output tokens 53.1k vs 49.2k (-7%), wall 1,165 s vs 1,170 s, tool errors 11 vs 16 (4 of them in `ts-bun-bug`, all `bash` and `edit` retries in passing runs). Runs: `data/eval/mac-core-{base2,rftpub}-r{0,1,2}`.
+- **Held-out eval without the time limit, and stage-2 DPO (2026-12-06).** On a Linux H200 box (rollouts run inside a Python mount-namespace sandbox, `rft/isolation.py`, since the box's Sysbox runtime blocks bubblewrap; `rft/verify_heldout.py` reproduced all 60 held-out tasks on Linux first), every arm ran `--split heldout --n 4 --max-time 600 --workers 8` with stock OMP 19.4.5 (`data/rft/dpo/run_arm.sh`). DPO starts from `rft-public` ckpt-00114 with a frozen copy of it as reference:
+
+  ```sh
+  uv run train/dpo_pairs.py data/rft/public-rft/dpo.jsonl -o data/rft/dpo/pairs.tokens.jsonl --exclude-repos cachetools,natsort,semver --val-frac 0.1
+  python train/dpo.py --pairs data/rft/dpo/pairs.tokens.jsonl --model /models/Qwen4-35B-A3B --init-adapter /vol/runs/rft-public/ckpt-00114 \
+    --out /work/dpo-run --adapter-out /work/rft-dpo --max-len 36000 --grad-accum 2 --lr 2e-5 --beta 0.1 --warmup 3 --epochs 1 --eval-every 30
+  data/rft/dpo/run_arm.sh heldout600-rft-dpo rft-dpo   # on the box, one per arm; full sequence in data/rft/dpo/chain.sh
+  python3 -m rft.compare_arms base=data/rft/rollouts/heldout600-base rft-public=data/rft/rollouts/heldout600-rft-public \
+    rft-dpo=data/rft/rollouts/heldout600-rft-dpo --pairs rft-public:base rft-dpo:rft-public rft-dpo:base --out data/rft/dpo/compare.json
+  ```
+
+  The 205 pairs split 182 train / 23 val by task hash; `--max-len 36000` keeps 120 train and 21 val pairs. One epoch is 60 steps (2,026 s, 106 GB peak). Train reward accuracy rose from 0.55 (steps 1 to 20) to 0.875 (steps 41 to 60); on the 21 val pairs it was 0.714 at steps 30 and 60, with val loss 0.587 to 0.536. The adapter moved 1.7% (relative L2) from `rft-public`.
+
+  | Held-out, 60 tasks x 4, 600 s | base | rft-public | rft-dpo |
+  | --- | --- | --- | --- |
+  | Passed | 226 / 240 (94.2%) | 226 / 240 (94.2%) | 229 / 240 (95.4%) |
+  | Per repo: cachetools, natsort, semver (of 80) | 72, 75, 79 | 69, 77, 80 | 74, 76, 79 |
+  | Failures at the 600 s budget / test failures | 8 / 6 | 12 / 2 | 8 / 3 |
+  | Tasks passed all 4 times | 53 | 53 | 53 |
+
+  Paired per-task differences (95% bootstrap CI over tasks): `rft-public` minus base 0.0 points (-2.5 to +2.1), `rft-dpo` minus `rft-public` +1.25 (-1.7 to +5.0), `rft-dpo` minus base +1.25 (-0.8 to +3.8). With the budget doubled and concurrency halved, base climbs from 74% to 94% and the earlier +2.5 points for `rft-public` vanish: the 300 s runs measured throughput under load more than capability. Neither adapter separates from base on unseen repos. `rft-dpo` passed the most runs and was picked for the downstream comparisons by the plan's strict "more passes" rule, but its lead is three runs. Its mean wall time (123 s against 148 s and 156 s) is confounded: base and `rft-public` shared one server with two adapters loaded, while `rft-dpo` ran alone. Outputs: `data/rft/rollouts/heldout600-{base,rft-public,rft-dpo}`, `data/rft/dpo/{compare,decision}.json`, adapter `data/runs/rft-dpo`.
+- **Mac hard suite, `rft-dpo` (2026-12-06).** The hard suite (12 tasks) on the Mac with `lora-rft-dpo-merged-f16.gguf` (converted with llama.cpp b12973's `convert_lora_to_gguf.py`, then `merge-qkv-gate`) as adapter 0 on one llama-server (Q4_K_M, shipped MTP draft at depth 3), 3 rounds alternating scale 0 and 1 through the server's `/lora-adapters` endpoint (runs `data/eval/mac-hard-{base3,rftdpo}-r{0,1,2}`). Base passed 36 of 36 and `rft-dpo` 35 of 36 (one `hard-ini-parser` miss). Over the 36 runs `rft-dpo` wrote 0.73x the output tokens (95% bootstrap over tasks 0.63 to 0.98) and took 0.69x the wall time (0.55 to 1.03), with 1.09x the turns. On small repo tasks the adapter is a cost saving at equal pass rate, the same shape as the earlier half-strength SFT adapter; SWE-bench below shows where that economy stops paying. Summary: `data/eval/mac-hard-rftdpo-summary.json`.
+
+### SWE-bench Verified, 100 tasks (2026-12-06)
+
+An outside benchmark for the public adapters, run entirely on one H200 box: stock OMP 19.4.5 (linux-x64 release binary, sha256 checked against the release `SHA256SUMS`) inside each instance's official SWE-bench image, on an internal Docker network with a per-task relay to the box's vLLM (no internet, no `/vol`), 3 CPUs and 12 GB per container, fresh home and profile per task, `--max-time 600`, 12 tasks at a time. One LoRA-enabled vLLM serves all three arms under different model names. The diff against the base commit is the prediction; `swebench` 4.1.0 scores it. During these runs vLLM listened on all interfaces, so a container could have reached it directly at the bridge gateway, bypassing the relay. None of the 300 trajectories mentions the bridge address or the adapter-loading endpoints, and their only mentions of port 8000 are in the repositories' own code and docs. `tools/serve_vllm.sh` now binds vLLM to 127.0.0.1, so the relay is the containers' only route to the model.
+
+```sh
+uv run --with pyarrow python swe/sample.py --out data/swe        # 100 Verified ids, proportional by repo and difficulty, seed 42
+SKIP_GOLD=0 swe/pipeline.sh                                       # on the box: gold-patch check, then base, then rft-public
+python3 swe/run_arm.py --arm rft-dpo --serve-model rft-dpo --mirror /vol/swe
+python3 swe/score.py --arm rft-dpo --workers 6 --mirror /vol/swe/rft-dpo/harness
+swe/pull.sh rft-dpo && python3 swe/summarize.py --arms base rft-public rft-dpo --dir data/swe   # on the laptop
+```
+
+Gold patches resolve 98 of 100: `psf__requests-1766` needs httpbin.org and `sphinx-doc__sphinx-9711` trips a `swebench` 4.1.0 log-parser miss, so both stay unresolved in every arm. 43 of the 100 images could not be pulled inside Daytona's nested Docker (rate limits, a layer-ownership error) and were imported with `crane` and checked to contain the base commit.
+
+| 100 tasks, 600 s | base | rft-public | rft-dpo |
+| --- | --- | --- | --- |
+| Resolved | 59 | 51 | 45 |
+| Empty patch (600 s budget / XML tool-call leak) | 25 (25 / 0) | 34 (29 / 5) | 44 (41 / 3) |
+| Hit the budget, any patch | 38 | 42 | 55 |
+| Patched but unresolved | 16 | 15 | 11 |
+| Resolved by difficulty: <15 min, 15 min to 1 h, 1 to 4 h | 26/41, 29/52, 4/7 | 26/41, 24/52, 1/7 | 20/41, 24/52, 1/7 |
+| Mean turns / mean wall | 35.3 / 405 s | 29.2 / 398 s | 27.0 / 436 s |
+| Server decode throughput (LLM tokens / request s) | 72.2 tok/s | 56.7 tok/s (-21.5%) | 54.6 tok/s (-24.4%) |
+
+Paired over tasks (95% bootstrap CI): `rft-public` minus base -8 points (-17 to +1; 6 tasks only it solved, 14 only base solved), `rft-dpo` minus base -14 points (-23 to -5; 4 against 18), `rft-dpo` minus `rft-public` -6 points (-14 to +2). On real repositories both adapters do worse than base, and the DPO round makes it worse, but the drop splits into serving overhead and a data-export bug rather than wrong patches. Although vLLM never queued a request and CPU steal was zero, runtime LoRA execution on the shared `--enable-lora` server ran 21.5% slower for `rft-public` (56.7 tok/s) and 24.4% slower for `rft-dpo` (54.6 tok/s) than `base` (72.2 tok/s), cutting the token budget available inside the 600 s cutoff; all 9 non-crash tasks where `base` passed and `rft-public` failed were 600 s timeouts (0 extra wrong patches). The remaining 5 `rft-public` losses (and 3 `rft-dpo` empty patches; 0 in `base`) were 3–22 s crashes where malformed XML leaked into assistant text (`<function=read>\n...<parameter=196-246\n</parameter>`), traced to `rft/export.py` omitting strict JSON-schema validation (76 of 231 training records contained extra `read`/`glob` keys, including literal numeric key `'1'`). For `rft-dpo`, unmasked-`<think>` DPO on 120 pairs destabilized `</think>` stopping (`p90` single-turn output hit the 16,384-token cap vs 12,241 for `rft-public`), raising timeouts from 38 to 55. Upgrading the small-library single-mutation pool to harder multi-file repositories and evaluating merged bf16 weights at matched decode speed addresses both confounds. Outputs: `data/swe/summary.json` (per repo, per difficulty, load), `data/swe/{base,rft-public,rft-dpo}/` (patches, results, harness reports, gzipped OMP event streams), `data/swe/tasks-100.json`.
+
+### Public LoRA v2 and v2.1 on SWE-smith (2026-12-07)
+
+Both fixes the SWE-bench result called for were tried: a multi-file training pool and merged bf16 weights (no `--enable-lora` server, so every arm decodes at base speed). Neither adapter clears the ship gate (more than 59 of 100 on merged weights, no XML tool-call leak, and base-level Mac suites), so nothing from this round is published.
+
+- **Pool.** `swe/smith_sample.py` draws 362 [SWE-smith](https://github.com/SWE-bench/SWE-smith) tasks (MIT, none from SWE-bench Verified's 12 repos) from 23 permissively licensed repos; `swe/smith_score.py` smoke-validates each (bug fails, gold passes) and keeps 338 (231 Python, 58 TypeScript, 49 Go, 22 repos). `swe/smith_rollout.py` ran base Qwen4-35B-A3B bf16 on fused vLLM, stock OMP 19.4.5 in the offline task containers, 4 reps per task, `--max-time 600`, with `--capture-context` so each rollout carries the request OMP actually sent. Grading uses the validated FAIL_TO_PASS and PASS_TO_PASS lists and rejects test edits: about 1,350 graded rollouts, 638 resolved.
+- **`pv2`** (rank 16, alpha 32, lr 4e-5, weight decay 0.05, 1 epoch, max length 32,768; 56 steps): 254 windows, only 51 from SWE-smith plus 219 re-exported `rft-public` windows. The export rejected any rollout with a tool error and `--strip-ignored-args` removed `offset`/`limit` from `read` while keeping the turn trained. Two findings from that export: requiring `tool_errors == 0` dropped 442 of the 623 passing SWE-smith rollouts because running the failing tests before the fix exits non-zero on `bash`, and 1,338 stripped arguments left trained `<think>` text describing a call that no longer matched. The data was 78% tiny-library mutants again.
+- **`pv2.1`** (same hyperparameters; 39 steps, 156 of 250 windows fit 32,768 tokens): `rft/export.py --allow-bash-errors --mask-bad-turns` ignores `isError` on `bash` and sets `weight=0` (context only) on any turn whose call has a schema violation, an `edit-validate` error, an ungrounded anchor or a non-bash tool error, instead of dropping the rollout or editing the call. XML leaks, `web_search`, looping and turns over 8,192 tokens still reject the rollout. 304 passing rollouts qualify (2,437 masked turns over 1,090 rollouts), 250 train and 17 validation windows, all SWE-smith. `tools/privacy_audit.py` finds no private marker (the `email` hits are `user@example.com` and `pkg@version` strings in source code).
+- **Merge check.** `tools/merge_lora.py` (shard by shard, 10 s) against the PEFT adapter on a LoRA-enabled server: validation NLL 0.3951 against 0.3950 for `pv2` and 0.3494 against 0.3497 for `pv2.1` (base 0.3990 and 0.3515 on the same windows), well inside the 0.002 bound.
+
+| SWE-bench Verified, 100 tasks, 600 s, merged bf16, no LoRA server | base (fused) | base (LoRA server, earlier) | `pv2` | `pv2.1` |
+| --- | --- | --- | --- | --- |
+| Resolved | 61 | 59 | 61 | 58 |
+| Empty patch | 22 | 25 | 27 | 26 |
+| XML tool-call leak, tasks | 1 | 0 | 3 | 0 |
+| Hit the budget | 36 | 38 | 38 | 38 |
+| Mean turns / mean wall | 35.7 / 411 s | 35.3 / 405 s | 33.7 / 380 s | 36.3 / 414 s |
+| Server decode throughput | 72.2 tok/s | 72.2 tok/s | 76.0 tok/s | 71.7 tok/s |
+
+Paired over tasks against fused base (95% bootstrap CI): `pv2` +0 points (-9 to +9; 10 tasks each way), `pv2.1` -3 points (-11 to +5; 7 against 10). The earlier base run and the fused base run are the same model and differ by 2 points (9 against 7 tasks), so differences of 2 to 3 tasks are inside run-to-run noise. The merged adapters decode at base speed (71.7 against 72.2 tok/s for `pv2.1`), so the 21 to 24% slowdown of the earlier arms came from the LoRA-enabled server. `pv2` leaks XML in 3 tasks (`django-13401`, `django-14349`, `sympy-13877`, all unresolved; the call stops mid-argument, the same signature as before); base leaked once in the fused run. `pv2.1` has none.
+
+| Mac, Q4_K_M + shipped MTP draft, 3 rounds, alternating | base | adapter |
+| --- | --- | --- |
+| core suite (20 tasks), `pv2` | 58 / 60 | 60 / 60 |
+| hard suite (12 tasks), `pv2` | 35 / 36 | 35 / 36 |
+| core suite, `pv2.1` | 59 / 60 | 57 / 60 |
+| hard suite, `pv2.1` | 36 / 36 | 34 / 36 |
+
+Misses for `pv2.1`: `regex-validator` twice and `py-offbyone` once on core, `hard-ini-parser` twice on hard; base missed `nested-indent-fix` once on core and nothing on hard. The matched tuned MTP draft head was not trained, because neither adapter cleared the gate it was meant to ship with. Runs: `data/swe/{base-fused,v2-merged,v21-merged}`, `data/eval/mac-{core,hard}-{base4,pv2,base5,pv21}-r{0,1,2}`, exports `data/rft/smith-v21`, windows `data/sft-pv2`, `data/sft-pv21`, checkpoints `/vol/pv2`, `/vol/pv21`. Two sandboxes, 16.7 box hours, about $114 of the $180 cap.
+
+### Public LoRA v3: distilled from an open-weight teacher (2026-12-08)
+
+v3 swaps the rejection-sampled base trajectories of `pv2` for an MIT-licensed teacher, DeepSeek-V4.1-Flash (`deepseek-flash` on the DeepSeek API), driving the same stock OMP 19.4.5 in the same offline task containers. After the bf16 check below confirmed that the Mac Q4_K_M edit-error spike is quantization noise (`18.8%` against `18.3%` for base on bf16, `8.5%` against `12.1%` on core), the masked-reasoning arm (`v3t-mask`) was extended to all 500 SWE-bench Verified tasks (**372/500 = 74.4%** against **299/500 = 59.8%** for fused base, +14.6 points, 95% CI +10.8 to +18.4, at less than half the wall time) and paired with a matched tuned MTP draft head. Both are published on Hugging Face: [wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) (PEFT + merged-`attn_qkv_gate` GGUF) and [wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) (Q4_K_M / Q8_0 / BF16 GGUF + bf16 `mtp.*` safetensors).
+
+- **Rollouts.** `swe/smith_rollout.py --serve-model deepseek-flash --upstream https://api.deepseek.com --api-key-env DEEPSEEK_API_KEY` routes each container's requests through `swe/relay.py`, which holds the key host-side and records the request OMP actually sent (`--capture-context`). A 20-task smoke run resolved 16. The full run covered 880 validated SWE-smith tasks from 22 repos (one rollout each, 600 s, 8 at a time) and resolved 584 (66%), graded against FAIL_TO_PASS and PASS_TO_PASS with test edits rejected; 100 `rft/repos.json` mutation tasks passed 85. Teacher API spend was about $28.50, run off-peak, with a guard that stops new rollouts before the balance falls under $3.
+- **Export.** `rft/export.py --keep 2 --allow-bash-errors --mask-bad-turns --window-tokens 24576 --max-turn-tokens 8192 --max-windows-per-rollout 4` turns 654 grounded passing rollouts into 1,743 windows (1,657 train, 86 validation); 759 turns are masked as context only (schema or edit errors, ungrounded anchors, `web_search`). `--max-windows-per-rollout` keeps long rollouts from dominating, and exported rows rewrite tailnet host names that the rollout host's DNS search list leaked into the sandbox `resolv.conf`. `tools/privacy_audit.py` finds no private marker (`data/report/privacy-sft-v3t.json`). None of the 22 training repos is one of Verified's 12.
+- **Two arms.** Rank 16, alpha 32, lr 8e-5, weight decay 0.05, one epoch, max length 32,768, on one H200 each. `v3t-mask` masks the teacher's reasoning (1.06M trained tokens, 415 steps, validation loss 0.2067 to 0.1654). `v3t-think` trains it (`format.py --train-thinking --max-think-tokens 2500`, which drops 18 windows with longer reasoning; 2.46M trained tokens, 410 steps, 0.7424 to 0.6519).
+- **Merge check.** Merged bf16 against the PEFT adapter on 48 validation windows: NLL 0.1860 against 0.1861 for `v3t-mask` and 0.6900 against 0.6896 for `v3t-think` (base 0.2300 and 0.7837), inside the 0.002 bound.
+
+| SWE-bench Verified, 100 tasks, 600 s, merged bf16 | base (fused) | `v3t-mask` | `v3t-think` |
+| --- | --- | --- | --- |
+| Resolved | 61 | 76 | 68 |
+| Empty patch | 22 | 1 | 6 |
+| XML tool-call leak, tasks | 1 | 0 | 0 |
+| Hit the budget | 36 | 8 | 14 |
+| Patched but unresolved | 17 | 23 | 26 |
+| Resolved by difficulty: <15 min, 15 min to 1 h, 1 to 4 h | 25/41, 33/52, 3/7 | 30/41, 41/52, 5/7 | 24/41, 39/52, 5/7 |
+| Mean turns / mean wall | 35.7 / 411 s | 37.2 / 188 s | 42.4 / 231 s |
+| Mean output tokens | 33,185 | 13,350 | 16,792 |
+| Server decode throughput | 72.2 tok/s | 74.2 tok/s | 74.9 tok/s |
+| Edit error rate | 31.6% (50/158) | 13.4% (25/186) | 21.8% (42/193) |
+
+Paired over tasks (95% bootstrap CI): `v3t-mask` minus base +15 points (+6 to +24; 19 tasks only it solved, 4 only base solved), `v3t-think` minus base +7 points (-2 to +16; 15 against 8), `v3t-think` minus `v3t-mask` -8 points (-16 to -1). Most of the gain comes from finishing inside the budget: `v3t-mask` writes 60% fewer output tokens, and 8 of its tasks hit the 600 s budget against 36 for base. The teacher's reasoning does not transfer well at this data size; training on it costs 8 points and 23% more wall time than masking it. The teacher may have seen Verified's public repositories during pretraining; the 22 SWE-smith training repos share none with Verified.
+
+| Mac, Q4_K_M + shipped MTP draft, 3 rounds, alternating | base | `v3t-mask` | `v3t-think` |
+| --- | --- | --- | --- |
+| core suite (20 tasks) | 58 / 60 | 59 / 60 | 58 / 60 |
+| hard suite (12 tasks) | 36 / 36 | 36 / 36 | 35 / 36 |
+| core output tokens / wall, ratio to base (95% CI over tasks) | 1 | 0.54 (0.43 to 0.68) / 0.57 (0.47 to 0.72) | 0.60 (0.49 to 0.76) / 0.88 (0.73 to 1.05) |
+| hard output tokens / wall, ratio to base | 1 | 0.69 (0.57 to 0.98) / 0.73 (0.54 to 1.20) | 0.83 (0.56 to 1.50) / 0.90 (0.58 to 1.65) |
+| core / hard edit error rate | 10.2% / 15.0% | 21.1% / 37.0% | 18.2% / 21.3% |
+
+Both adapters were served as llama.cpp LoRA GGUFs (`convert_lora_to_gguf.py`, then `tools/lora_adapters.py merge-qkv-gate`) on one llama-server, switched per run through `/lora-adapters`. Misses: base `multi-edit-one-file` and `answer-callers` on core; `v3t-mask` `regex-validator` once; `v3t-think` `nested-indent-fix` and `regex-validator` on core and `hard-ini-parser` once on hard.
+
+The failed criterion is edits that OMP rejects without applying; the rejection names the current file hash and the model resends. 27 of the 35 rejected `v3t-mask` edits on the Mac cite a file hash the session never displayed, 16 of them the placeholder tags of the edit tool's own example (`#A1B2`, `#0000`); 7 of base's 12 rejections are of that kind. No teacher edit in the training windows uses those placeholders. The rejections add turns (1.07x on core, 1.19x on hard); every hard run still passed. Runs: `data/swe/{base-fused,v3t-mask-merged,v3t-think-merged}`, `data/eval/mac-{core,hard}-{base6,v3t-mask,v3t-think}-r{0,1,2}`, NLL `data/eval/v3t-nll`, rollouts `data/smith-runs/v3t-{smoke,flash}` and `data/rft/rollouts/v3t-rft`, export `data/rft/smith-v3`, windows `data/sft-v3t-{mask,think}`, checkpoints `data/runs/v3t-{mask,think}` and `/vol/v3t`, GGUF adapters `data/mac-lora/gguf/lora-v3t-*`. Three sandboxes, 8.1 box hours, about $48.83.
+
+Most of that gap comes from the Q4_K_M quantization. The same suites against bf16 weights on vLLM (one H200; base and `v3t-mask` as adapter `lora` on one LoRA-enabled server; 3 rounds each) give these edit error rates:
+
+| Mac suites, vLLM bf16, 3 rounds | base | `v3t-mask` |
+| --- | --- | --- |
+| core passed / edit error rate | 59 / 60, 12.1% (8/66) | 59 / 60, 8.5% (5/59) |
+| hard passed / edit error rate | 36 / 36, 24.6% (16/65) | 35 / 36, 30.2% (16/53) |
+| core / hard output tokens | 42,399 / 102,353 | 32,091 / 67,934 |
+| rejected edits citing a placeholder tag | 0 of 24 | 3 of 21 |
+
+At bf16 the adapter's combined rate (18.8%, 21/112) matches base (18.3%, 24/131), and placeholder tags nearly disappear (3 against 16 on Q4_K_M). The hard suite rejects more edits from both arms on vLLM than base saw on llama.cpp, so its 12% threshold fails for base too. The one `v3t-mask` miss is `hard-ini-parser`, an empty-input assertion, not an edit failure. Runs: `data/eval/mac-{core,hard}-bf16{base,mask}-r{0,1,2}`; `MAX_LEN=98304 tools/serve_vllm.sh /work/adapters/v3t-mask` with the `qwen4-eval-vllm` OMP profile. One sandbox, 0.7 box hours, about $4.08.
+
+**Full 500/500 SWE-bench Verified.** To remove 100-task sample variance, the remaining 400 SWE-bench Verified tasks (`data/swe/remaining-400/tasks-s{0..3}.json`, disjoint from `tasks-100.json`) ran on 4 parallel H200 shards (`base-fused` vs `v3t-mask-merged`, same stock `omp/19.4.5` and 600 s cutoff; 12.31 box hours, $84.09, `data/swe/remaining-400/summary-500.json`):
+
+| SWE-bench Verified, all 500 tasks, 600 s, merged bf16 | base (fused) | `v3t-mask` |
+| --- | --- | --- |
+| Resolved | 299 / 500 (59.8%) | **372 / 500 (74.4%)** |
+| Per-100 shard resolved (`tasks-100`, `s0`, `s1`, `s2`, `s3`) | 61, 59, 62, 52, 65 | **76, 71, 78, 67, 80** |
+| Resolved in `<= 30k` / `<= 50k` output tokens | 157 / 276 | **334 / 368** |
+| Patched / empty patch / hit 600 s budget | 376 / 124 / 211 | **495 / 5 / 33** |
+| XML tool-call leak, tasks | 8 | **0** |
+| Mean turns / mean wall | 36.4 / 436.7 s | **38.7 / 189.0 s (-56.7%)** |
+| Mean output tokens (total across 500 tasks) | 34,666 (17.33M) | **13,765 (6.88M, -60.3%)** |
+| Edit error rate / `web_search` calls | 24.1% (189/785) / 470 | **17.9% (216/1207) / 278** |
+| By difficulty: `<15m`, `15m–1h`, `1–4h`, `>4h` | 144/194, 146/261, 8/42, 1/3 | **160/194, 193/261, 19/42, 0/3** |
+
+Paired over all 500 tasks (10,000 bootstrap draws): `v3t-mask` minus fused base is **+14.6 percentage points** (+73 tasks; 95% CI **+10.8 to +18.4** points, +54 to +92 tasks; 87 tasks only `v3t-mask` solved, 14 only base solved, 285 both, 114 neither). Every 100-task shard improves by +12 to +16 points, the hardest multi-hour slice (`1–4 h`) jumps from 19.0% (8/42) to 45.2% (19/42), and `v3t-mask` wins or ties all 12 repositories (`django/django` 130→176/231, `sphinx` 24→31/44, `matplotlib` 17→22/34, `astropy` 12→16/22, `sympy` 50→54/75).
+
+**Matched tuned MTP draft head for `v3t-mask`.** Trained on 470 scrubbed sequences (389 base + 81 completed `v3t-mask` Mac runs; 248 train / 74 val / 148 test; 0 flagged hits in `mtp/scan_seqs.py`) against frozen hidden states extracted from merged `v3t-mask` (`train.py --train nonexpert --lr 2e-5 --kl 0.5`, best at epoch 3, 1.58 h on one H200, $9.15, `data/mtp/v3t-mask/result.json`):
+
+| Matched MTP head (`v3t-mask` trunk) | Shipped head | Matched tuned head | Gain |
+| --- | --- | --- | --- |
+| Offline test acceptance (148 seqs) | 0.4731 | **0.6539** | +18.1 pts (CI +17.5 to +18.6) |
+| Offline test tokens / draft round | 2.42 | **2.96** | +22.4% (step 2/3: .538/.299 → .809/.754) |
+| Mac live acceptance (`llama-b12973` Q4_K_M + LoRA, 60 turns) | 0.5114 | **0.7528** | +24.15 pts (CI +22.1 to +26.3), 60/60 identical text |
+| Mac live decode speed (A-B-A: before / matched / after) | 46.05 / 36.68 tok/s | **51.47 tok/s** | +11.8% cold / +40.3% warmed (+24.4% vs A-B-A mean) |
+
+Exported to GGUF (`BF16`, `Q8_0`, `Q4_K_M`; `export.py verify` confirms 32/32 tensors and exact quant layout) and oMLX (`data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-v3t-mask`). Published: [wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) and [wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF).
 
 ## GPU runs (Daytona)
 
@@ -405,26 +559,39 @@ Results: `data/mac-lora/results/context-{llama,omlx}.json` with server logs.
 Qwen4 ships a multi-token-prediction head that llama.cpp and oMLX use as a speculative draft. `mtp/` fine-tunes that head on the model's own OMP agent outputs so its drafts agree with the trunk more often; the trunk and its output are unchanged (greedy text matched the shipped-draft runs on every replayed turn).
 
 ```sh
-uv run mtp/data.py eval --out data/mtp/seqs.jsonl                                          # OMP session turns -> token sequences, split by task
+uv run mtp/data.py eval --out data/mtp/seqs.jsonl                                          # OMP session turns -> scrubbed token sequences, split by task
+uv run mtp/scan_seqs.py                                                                    # privacy gate: decodes every sequence, exits 1 on any marker hit
 /work/venv-train/bin/python mtp/extract_h.py --out /work/mtp-h --model /models/Qwen4-35B-A3B   # on the box: frozen trunk states
 /work/venv-train/bin/python mtp/train.py train --cache /work/mtp-h --train nonexpert --out /work/mtp-runs/RUN
 /work/venv-train/bin/python mtp/train.py eval --cache /work/mtp-h --splits val,test --out RESULT.json --head HEAD
-python3 mtp/measure_live.py run llama --tag tuned --draft data/mtp/gguf/tuned/mtp-tuned-Q4_K_M.gguf   # on the Mac
+python3 mtp/measure_live.py run llama --tag scrubbed --draft data/mtp/gguf/tuned-scrubbed/mtp-tuned-Q4_K_M.gguf   # on the Mac
 ```
 
-Exact arguments are in `mtp/FEASIBILITY.md` and `mtp/MEASURE.md`. Training data: 389 OMP sessions (207 train sequences), 6 epochs on one H200 (2.24 h of box time with extraction and export); the best checkpoint is epoch 5.
+Exact arguments are in `mtp/FEASIBILITY.md` and `mtp/MEASURE.md`. Training data: 389 OMP sessions (207 train sequences) rendered from privacy-scrubbed text (`mtp/scrub.py`: home path, username, private hosts, custom agent names, emails and paths outside the repo are rewritten before tokenizing), and `mtp/scan_seqs.py` finds no marker in any decoded training target or context. The first tuned head was trained on unscrubbed sequences, carried the owner's home path in its training targets, and is not published; the numbers below are the scrubbed retrain with the same recipe. 6 epochs on one H200 (1.42 h of box time with weights download and extraction); the best checkpoint is epoch 6.
 
-| Held-out agent turns | Shipped head | Tuned head |
+| Held-out agent turns | Shipped head | Tuned head (scrubbed) |
 | --- | --- | --- |
-| Offline acceptance (122 sequences, 10 tasks) | 0.478 | 0.657 (+0.161 to +0.190, 95% CI over tasks) |
-| Offline tokens per draft round | 2.43 | 2.97 (+22%) |
-| llama.cpp b12973 live acceptance, `--spec-draft-n-max 3` (60 turns) | 0.513 | 0.754 |
-| llama.cpp decode tok/s | 53.6, 46.1 (two runs) | 57.6, 58.4 |
-| oMLX 0.8.5 tokens per verify cycle (30 turns) | 2.06 | 2.68 (+30%) |
-| oMLX decode tok/s | 55.7 | 61.4 (+10%, CI +4.9% to +16.1%) |
+| Offline acceptance (122 sequences, 10 tasks) | 0.478 | 0.657 (+0.160 to +0.190, 95% CI over tasks) |
+| Offline tokens per draft round | 2.44 | 2.97 (+22%) |
+| llama.cpp b12973 live acceptance, `--spec-draft-n-max 3` (60 turns) | 0.513 | 0.747 |
+| llama.cpp decode tok/s | 48.8, 45.0 (two runs) | 57.9, 57.3 (+19% and +27%) |
+| oMLX 0.8.5 tokens per verify cycle (30 turns) | 2.07 | 2.51 (+21%) |
+| oMLX decode tok/s | 60.3 | 60.5 (+0.2%, CI -2.6% to +3.1%) |
 
-- All of the gain is at draft steps 2 and 3; step 1 agreement does not move (0.858 vs 0.857).
-- Draft depth 3 (`--spec-draft-n-max 3`, as in every measurement above) is still the fastest with the tuned head on llama.cpp: depth 2 decodes 10% slower, depth 4 7% slower, and depth 5 12% slower, although acceptance at depth 2 is 0.836. Table in `mtp/MEASURE.md` section 3.
-- The two identical shipped runs on llama.cpp differ by 14% in speed, so the llama.cpp speedup is +7% to +27%. Acceptance is deterministic and matched to the token across reruns.
-- The val split has 5 tasks and the test split 10, and the live check replays prompts greedily; an end-to-end agent run with the tuned head is not measured.
+- All of the gain is at draft steps 2 and 3; step 1 agreement does not move (-0.002 offline). In oMLX, step 2 acceptance goes from 0.61 to 0.82 and step 3 from 0.31 to 0.78.
+- Draft depth 3 (`--spec-draft-n-max 3`, as in every measurement above) was the fastest with the first tuned head on llama.cpp: depth 2 decoded 10% slower, depth 4 7% slower, and depth 5 12% slower. Table in `mtp/MEASURE.md` section 3; the sweep was not repeated for the scrubbed head.
+- The two shipped runs on llama.cpp differ by 8% in speed (14% in the earlier session), so the llama.cpp speedup is about +19% to +27%. Acceptance is deterministic and matched to the token across reruns. The oMLX decode gain measured with the first tuned head (+10%) did not reproduce in this session: shipped decoded 60.3 tok/s against 55.7 before, and neither tuned head separates from it (58.8 and 60.5, CI spans zero) while tokens per cycle rise 21% to 26%. Other processes were running on the Mac, so treat oMLX decode speed as unresolved.
+- The val split has 5 tasks and the test split 10, and the live check above replays prompts greedily. Greedy text matched the shipped-draft runs on 60/60 llama.cpp turns and 30/30 oMLX turns for the scrubbed head.
+- **End-to-end on oMLX (2026-12-06).** The full OMP harness ran the core suite (20 tasks) on oMLX 0.8.5 with `Qwen4-35B-A3B-oQ4e`, 3 rounds alternating the tuned (scrubbed) and shipped heads, one fresh server per run, prefix cache on (profile `qwen4-eval-omlx`, port 18091). This is the first live agent eval on oMLX in this repo.
+
+  | Core suite, 3 rounds | Shipped head | Tuned head |
+  | --- | --- | --- |
+  | Passed | 58 / 60 | 56 / 60 |
+  | Tokens per verify cycle | 2.15, 2.25, 2.20 | 2.58, 2.61, 2.65 (+19%) |
+  | Draft acceptance, steps 2 / 3 | 0.53 / 0.27 | 0.77 / 0.71 |
+  | Decode tok/s, per round | 46.9, 37.8, 50.9 | 47.0, 37.1, 54.4 |
+  | Wall time, 60 runs | 1,546 s | 1,496 s |
+
+  The gap is `answer-callers`, which the tuned arm failed twice; `regex-validator` failed twice in each arm. The harness samples rather than decoding greedily, and pass counts move by a task or two between rounds of the same arm, so the two-task gap is within noise. Tokens per cycle rise as in the replay, but decode speed moved 37 to 54 tok/s between rounds of the same head, so a few percent of speed is not resolvable here; on oMLX the tuned head is a draft-agreement gain without a demonstrated speed gain. Decode tok/s is completion tokens over request time minus time to first token, from the server log. Summary: `data/eval/omlx-core-summary.json`; runs `data/eval/omlx-core-{tuned,shipped}-r{0,1,2}`.
+- **Published.** GGUF draft for llama.cpp: [wolfiesch/Qwen4-35B-A3B-mtp-tuned-GGUF](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-mtp-tuned-GGUF). oMLX model with the tuned head: [wolfiesch/Qwen4-35B-A3B-oQ4e-mtp-tuned](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-oQ4e-mtp-tuned). Both are the scrubbed retrain.
 - A head tuned against base must be retrained against base plus a LoRA before serving them together: rerun `extract_h.py` with the merged model as `--trunk` (about 7 min), then `train.py` (about 1 h).

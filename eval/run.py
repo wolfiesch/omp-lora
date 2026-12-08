@@ -235,14 +235,33 @@ def run_task(task: Task, args, out: Path, rep: int) -> dict:
     }
 
 
+# OMP's --mode json writes a message_update per streamed delta, each carrying the whole partial message,
+# and a tool_execution_update per output chunk: a long thinking turn reaches gigabytes. No reader uses them.
+STREAM_DELTAS = ('{"type":"message_update"', '{"type":"tool_execution_update"')
+
+
 def load_events(path: Path) -> list[dict]:
     events = []
-    for line in path.read_text().splitlines():
-        try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            pass
+    # line by line: the file can dwarf the events kept
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith(STREAM_DELTAS):
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
     return events
+
+
+def compact_events(path: Path) -> None:
+    """Rewrite an events file without its streaming deltas."""
+    tmp = path.with_name(path.name + ".tmp")
+    with path.open(encoding="utf-8") as src, tmp.open("w", encoding="utf-8") as dst:
+        for line in src:
+            if not line.startswith(STREAM_DELTAS):
+                dst.write(line)
+    tmp.replace(path)
 
 
 def score(task: Task, wd: Path, answer: str) -> tuple[bool, str]:

@@ -17,6 +17,9 @@ match what the server renders):
   windows     SFT-window JSONL ({messages, tools}, build_sft.py schema; assistant turns with weight 1 are the
               generated ones). This is the entry point for later bf16 vLLM rollouts of base + LoRA.
 
+Privacy: messages and the captured prompt are scrubbed (mtp/scrub.py) before they are tokenized; the prompt variant
+is still fitted on the unscrubbed render, because the server saw the real text. `mtp/scan_seqs.py` is the gate.
+
 Runs where a LoRA adapter was active are kept apart (`label` = lora) and are excluded from the default output.
 
 Output (data/mtp/seqs.jsonl, one record per sequence):
@@ -26,6 +29,7 @@ Output (data/mtp/seqs.jsonl, one record per sequence):
 
 Usage:
   uv run mtp/data.py eval --out data/mtp/seqs.jsonl
+  uv run mtp/data.py eval --ids-from <old seqs.jsonl> --out data/mtp/seqs.jsonl   # the same sessions, rebuilt
   uv run mtp/data.py windows data/rollouts/train.jsonl --label base-bf16 --out data/mtp/seqs-vllm.jsonl
 """
 
@@ -159,9 +163,19 @@ def read_session(path: Path):
 
 def build_eval(fmt, enc, args) -> tuple[list[dict], Counter]:
     import build_sft
+    from scrub import Scrubber
 
     prompts = load_prompts(Path(args.prompts), Path(args.extra_prompts))
     variants = sorted({v for v, _ in prompts})
+    only = (
+        {
+            json.loads(line)["id"]
+            for line in Path(args.ids_from).read_text().splitlines()
+        }
+        if args.ids_from
+        else None
+    )
+    scrub = Scrubber()
     run_pref: dict[str, str] = {}
     stats: Counter = Counter()
     out = []
@@ -177,6 +191,11 @@ def build_eval(fmt, enc, args) -> tuple[list[dict], Counter]:
             stats["runs_skipped_lora"] += 1
             continue
         for path in session_files(eval_dir / run):
+            sid = (
+                f"{run}/{path.relative_to(eval_dir / run / 'sessions').with_suffix('')}"
+            )
+            if only is not None and sid not in only:
+                continue
             info, msgs, usage = read_session(path)
             stats["sessions"] += 1
             if msgs is None:
@@ -260,35 +279,32 @@ def build_eval(fmt, enc, args) -> tuple[list[dict], Counter]:
                 ]
                 score = max(err) if err else 10**9
                 if best is None or score < best[0]:
-                    first_user = next(
-                        i
-                        for i, t in enumerate(ids)
-                        if t
-                        == enc.tok.tokenize_segment("<|im_start|>", allow_special=True)[
-                            0
-                        ]
-                        and i > 0
-                    )
-                    best = (
-                        score,
-                        variant,
-                        ids,
-                        turn_of,
-                        starts,
-                        err,
-                        prompt,
-                        first_user,
-                    )
+                    best = (score, variant, rec_msgs, prompt)
             if best is None:
                 stats["skip_no_prompt"] += 1
                 continue
-            score, variant, ids, turn_of, starts, err, prompt, first_user = best
+            score, variant, rec_msgs, prompt = best
             if score <= args.max_prompt_mismatch:
                 run_pref[run] = variant
             if score > args.max_prompt_mismatch:
                 stats["skip_prompt_mismatch"] += 1
                 print(f"mismatch {score}: {path}", file=sys.stderr)
                 continue
+            # the variant was fitted on the real text (the server saw it); the sequence is the scrubbed render,
+            # tokenized once, so `turn` and `prefix_len` describe exactly the ids that are stored
+            ids, turn_of, _ = encode(
+                fmt,
+                enc,
+                [scrub.message(m) for m in rec_msgs],
+                scrub.value(prompt["tools"]),
+                gen_flags,
+            )
+            first_user = next(
+                i
+                for i, t in enumerate(ids)
+                if t == enc.tok.tokenize_segment("<|im_start|>", allow_special=True)[0]
+                and i > 0
+            )
             n_gen = sum(t >= 0 for t in turn_of)
             stats["kept"] += 1
             stats["tokens"] += len(ids)
@@ -297,7 +313,7 @@ def build_eval(fmt, enc, args) -> tuple[list[dict], Counter]:
             # shared prefix = system + tools (up to the first user header); the date/cwd reminder sits in the user turn.
             out.append(
                 {
-                    "id": f"{run}/{path.relative_to(eval_dir / run / 'sessions').with_suffix('')}",
+                    "id": sid,
                     "source": "eval",
                     "run": run,
                     "task": task,
@@ -313,6 +329,7 @@ def build_eval(fmt, enc, args) -> tuple[list[dict], Counter]:
                     "server_prompt_tokens": usage,
                 }
             )
+    stats.update({f"scrub_{k}": v for k, v in scrub.counts.items()})
     return out, stats
 
 
@@ -382,6 +399,10 @@ def main() -> int:
         type=int,
         default=64,
         help="skip sessions whose rendered prompt length differs from the server's by more tokens than this",
+    )
+    e.add_argument(
+        "--ids-from",
+        help="only the sessions whose ids are in this seqs.jsonl (rebuild a fixed set, e.g. after a scrub change)",
     )
     w = sub.add_parser(
         "windows", help="SFT-window JSONL (build_sft.py schema), e.g. vLLM rollouts"

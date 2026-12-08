@@ -11,9 +11,10 @@ Files (all under `~/Projects/omp-lora`):
 | --- | --- |
 | held-out replay prompts (60 turns of 30 test sessions, 5.6k-22k tokens each) | `data/mtp/live-prompts.json` |
 | shipped draft (reference) | `~/tmp/qwen4-bench.mJepCp/mtp-Qwen4-35B-A3B-Q4_K_M.gguf` |
-| tuned draft | `data/mtp/gguf/tuned/mtp-tuned-Q4_K_M.gguf` (Q8_0 / BF16: rebuild with the command at the end) |
-| tuned oMLX model dir | `data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-tuned/` (build step below) |
-| tuned head, bf16 HF names | `data/mtp/runs/ne_kl05/best.safetensors` |
+| tuned draft (scrubbed retrain) | `data/mtp/gguf/tuned-scrubbed/mtp-tuned-Q4_K_M.gguf` (Q8_0 / BF16: rebuild with the command at the end) |
+| tuned oMLX model dir (scrubbed retrain) | `data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-tuned-scrubbed/` (build step below) |
+| tuned head, bf16 HF names (scrubbed retrain) | `data/mtp/runs/ne_kl05_scrubbed/best.safetensors` |
+| first tuned head (unscrubbed training data, carries the owner's home path in its targets; never publish) | `data/mtp/gguf/tuned/`, `data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-tuned/`, `data/mtp/runs/ne_kl05/` |
 
 ## 1. llama.cpp
 
@@ -21,9 +22,9 @@ Files (all under `~/Projects/omp-lora`):
 cd ~/Projects/omp-lora
 # shipped draft vs tuned draft vs MTP off; ~6 min each
 python3 mtp/measure_live.py run llama --tag shipped
-python3 mtp/measure_live.py run llama --tag tuned --draft data/mtp/gguf/tuned/mtp-tuned-Q4_K_M.gguf
+python3 mtp/measure_live.py run llama --tag scrubbed --draft data/mtp/gguf/tuned-scrubbed/mtp-tuned-Q4_K_M.gguf
 python3 mtp/measure_live.py run llama --tag off --no-mtp          # optional: speedup over no speculation
-python3 mtp/measure_live.py compare data/mtp/live/llama-shipped.json data/mtp/live/llama-tuned.json
+python3 mtp/measure_live.py compare data/mtp/live/llama-shipped.json data/mtp/live/llama-scrubbed.json
 ```
 
 `run` starts `llama-b12973/llama-server` with exactly the production flags (`-md DRAFT -ngl 99 -ngld 99
@@ -45,9 +46,9 @@ because `mlx` lives there):
 ```bash
 cd ~/Projects/omp-lora
 ~/tmp/qwen4-bench.mJepCp/venv-omlx/bin/python mtp/export_omlx.py write \
-    --mtp data/mtp/runs/ne_kl05/best.safetensors \
+    --mtp data/mtp/runs/ne_kl05_scrubbed/best.safetensors \
     --omlx ~/tmp/qwen4-bench.mJepCp/omlx-models/Qwen4-35B-A3B-oQ4e-mtp \
-    --out data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-tuned
+    --out data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-tuned-scrubbed
 ```
 
 It re-quantizes the head at the shipped bit widths (plain round-to-nearest; the shipped oQ4e used an imatrix refinement),
@@ -55,9 +56,9 @@ writes only the shards holding `mtp.*`, and reads every new tensor back from the
 
 ```bash
 python3 mtp/measure_live.py run omlx --tag shipped
-python3 mtp/measure_live.py run omlx --tag tuned --model-dir data/mtp/omlx
-python3 mtp/measure_live.py compare data/mtp/live/omlx-shipped.json data/mtp/live/omlx-tuned.json
-python3 mtp/measure_live.py cycles data/mtp/live/omlx-shipped.server.log data/mtp/live/omlx-tuned.server.log
+python3 mtp/measure_live.py run omlx --tag scrubbed --model-dir data/mtp/omlx --model-name Qwen4-35B-A3B-oQ4e-mtp-tuned-scrubbed   # --model-name: data/mtp/omlx holds several dirs
+python3 mtp/measure_live.py compare data/mtp/live/omlx-shipped.json data/mtp/live/omlx-scrubbed.json
+python3 mtp/measure_live.py cycles data/mtp/live/omlx-shipped.server.log data/mtp/live/omlx-scrubbed.server.log
 ```
 
 Add `--limit 30` to either `run` to halve the time (each oMLX run is ~10 min for 30 prompts). oMLX drafts adaptively, so
@@ -103,6 +104,6 @@ b12973 sources for the converter and its `llama-quantize`):
 ```bash
 cd ~/Projects/omp-lora
 PYTHONPATH=/tmp/maclora/llama.cpp-b12973/gguf-py /tmp/maclora/venv-gguf/bin/python mtp/export.py gguf \
-    --mtp data/mtp/runs/ne_kl05/best.safetensors --name tuned --quants bf16,q8_0 \
+    --mtp data/mtp/runs/ne_kl05_scrubbed/best.safetensors --name tuned --out data/mtp/gguf/tuned-scrubbed --quants bf16,q8_0 \
     --llama-cpp /tmp/maclora/llama.cpp-b12973   # --quantize defaults to ~/tmp/qwen4-bench.mJepCp/llama-b12973/llama-quantize
 ```
