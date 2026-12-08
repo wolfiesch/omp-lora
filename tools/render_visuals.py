@@ -7,6 +7,7 @@
     uv run tools/render_visuals.py            # every chart, rendered by the installed Google Chrome
     uv run tools/render_visuals.py --html     # also keep the HTML next to each PNG
     uv run tools/render_visuals.py --video    # MP4s for X in dist/video/ instead: animate in, then hold
+    uv run tools/render_visuals.py --gif      # the MP4s plus looping GIFs (1280 px, 30 fps) beside them
 
 Every number comes from a README results table; the source table is named beside it. The style follows
 omp.sh and Tern: black surface, Geist and Geist Mono, ink grays, and the omp magenta-to-violet gradient
@@ -524,7 +525,7 @@ CHOREOGRAPHY = """() => {
 }"""
 
 
-async def render_video(browser, name: str, html: str, hold: float) -> None:
+async def render_video(browser, name: str, html: str, hold: float, gif: bool) -> None:
     w, h = map(int, re.search(r"\.card\{width:(\d+)px;height:(\d+)px\}", html).groups())
     pg = await browser.new_page(
         device_scale_factor=VIDEO_W / w, viewport={"width": w, "height": h}
@@ -560,9 +561,21 @@ async def render_video(browser, name: str, html: str, hold: float) -> None:
             raise SystemExit(f"ffmpeg failed for {out}")
     await pg.close()
     print(f"wrote {out} ({intro_ms / 1000:.1f} s intro + {hold:g} s hold)")
+    if gif:
+        # One palette for the whole clip; the hold ends on the poster frame, so the loop is seamless.
+        gif_out = out.with_suffix(".gif")
+        ffmpeg = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
+            "-vf", "fps=30,scale=1280:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];"
+                   "[b][p]paletteuse=dither=sierra2_4a",
+            "-loop", "0", str(gif_out),
+        )  # fmt: skip
+        if await ffmpeg.wait():
+            raise SystemExit(f"ffmpeg failed for {gif_out}")
+        print(f"wrote {gif_out}")
 
 
-async def render(keep_html: bool, video: bool, hold: float) -> None:
+async def render(keep_html: bool, video: bool, gif: bool, hold: float) -> None:
     from playwright.async_api import async_playwright
 
     if video:
@@ -574,7 +587,7 @@ async def render(keep_html: bool, video: bool, hold: float) -> None:
             if keep_html:
                 (ASSETS / f"{name}.html").write_text(html)
             if video:
-                await render_video(browser, name, html, hold)
+                await render_video(browser, name, html, hold, gif)
             else:
                 await render_png(browser, name, html)
         await browser.close()
@@ -591,7 +604,10 @@ if __name__ == "__main__":
         "--video", action="store_true", help="write animated MP4s to dist/video/"
     )
     ap.add_argument(
+        "--gif", action="store_true", help="also write looping GIFs; implies --video"
+    )
+    ap.add_argument(
         "--hold", type=float, default=15, help="seconds to hold the finished card"
     )
     args = ap.parse_args()
-    asyncio.run(render(args.html, args.video, args.hold))
+    asyncio.run(render(args.html, args.video or args.gif, args.gif, args.hold))
