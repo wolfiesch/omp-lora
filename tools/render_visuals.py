@@ -511,13 +511,13 @@ CHOREOGRAPHY = """() => {
     el.style.minWidth = `${el.getBoundingClientRect().width}px`;
     el.style.textAlign = "right";
     if (getComputedStyle(el).display === "inline") el.style.display = "inline-block";
-    counters.push({ el, pre, post, target, places, clock: play(el, [], startOf(el), grow) });
+    counters.push({ el, pre, post, target, places, grouped: num.includes(","), clock: play(el, [], startOf(el), grow) });
   }
   window.__seek = (t) => {
     for (const a of anims) a.currentTime = t;
     for (const c of counters) {
       const v = c.target * (c.clock.effect.getComputedTiming().progress ?? 0);
-      c.el.textContent = c.pre + v.toLocaleString("en-US", { minimumFractionDigits: c.places, maximumFractionDigits: c.places }) + c.post;
+      c.el.textContent = c.pre + v.toLocaleString("en-US", { minimumFractionDigits: c.places, maximumFractionDigits: c.places, useGrouping: c.grouped }) + c.post;
     }
   };
   return Math.max(...anims.map((a) => a.effect.getComputedTiming().endTime));
