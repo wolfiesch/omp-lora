@@ -257,10 +257,8 @@ def stat_row(items: list[tuple[str, str]], pad: int = 22) -> str:
     )
 
 
-def ablation_mtp() -> str:
-    abl_rows = ablation_rows()
-
-    plot_h = 280  # pixels for 0-100% agreement
+def mtp_plot(plot_h: int = 280) -> str:
+    """Per-step draft agreement, shipped against matched head, on a 0-100% axis."""
 
     def column(v: float, ours: bool) -> str:
         fill = (
@@ -287,6 +285,14 @@ def ablation_mtp() -> str:
         f"<div class='num' style='position:absolute;left:-44px;bottom:{plot_h * t / 100 + 4}px;font-size:11px;color:var(--ghost)'>{t}%</div>"
         for t in (0, 25, 50, 75, 100)
     )
+    return f"""<div style="position:relative;margin:44px 0 0 44px;height:{plot_h}px">{gridlines}
+        <div style="position:absolute;inset:0;display:flex">{bars}</div>
+      </div>
+      <div style="display:flex;margin:14px 0 0 44px">{steps}</div>"""
+
+
+def ablation_mtp() -> str:
+    abl_rows = ablation_rows()
 
     stats = stat_row(
         [
@@ -320,14 +326,60 @@ def ablation_mtp() -> str:
     </div>
     <div class="col" style="padding-left:52px">
       <div class="sec"><i>02</i>MTP draft agreement by step · 148 held-out sequences</div>
-      <div style="position:relative;margin:44px 0 0 44px;height:{plot_h}px">{gridlines}
-        <div style="position:absolute;inset:0;display:flex">{bars}</div>
-      </div>
-      <div style="display:flex;margin:14px 0 0 44px">{steps}</div>
+      {mtp_plot()}
       <div style="display:flex;margin-top:auto;margin-left:-22px">{stats}</div>
     </div>
   </div>
   <div class="foot" style="margin-top:26px"><span>Merged bf16, stock oh-my-pi 19.4.5 · MTP live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns, A-B-A</span><span>omp-lora</span></div>
+</div></div>"""
+    return page(body, 1600, 760)
+
+
+def mtp_head() -> str:
+    """README chart: the matched MTP draft head alone.
+
+    Live numbers are the README headline MTP row; tokens per draft round is the pipeline.md matched-head table.
+    """
+    metrics = "".join(
+        f"""<div style="padding:20px 0;border-top:1px solid var(--rule)">
+              <div style="font-size:32px;font-weight:600;letter-spacing:-.03em">{big}</div>
+              <div style="font-size:13.5px;color:var(--faint);margin-top:6px">{small}</div></div>"""
+        for big, small in [
+            (
+                "<span style='color:var(--faint);font-weight:500'>0.511</span> → <span class='grad'>0.753</span>",
+                "live draft acceptance, +24.15 pts (95% CI +22.1 to +26.3)",
+            ),
+            (
+                "<span style='color:var(--faint);font-weight:500'>41.4</span> → <span class='grad'>51.5 tok/s</span>",
+                "mean decode speed, +24.4%",
+            ),
+            (
+                "<span style='color:var(--faint);font-weight:500'>2.42</span> → <span class='grad'>2.96</span>",
+                "tokens per draft round, offline test set",
+            ),
+            ("60 / 60", "greedy replies identical to the shipped head's"),
+        ]
+    )
+    body = f"""
+<div class="card"><div class="inner" style="padding:52px 60px 34px">
+  <div style="display:flex;justify-content:space-between;align-items:flex-end">
+    <div>
+      <div class="eyebrow"><span class="dot"></span>omp-lora v3 <span style="color:var(--ghost)">/</span> matched MTP draft head</div>
+      <h1 style="font-size:40px;margin-top:16px">Same replies. <span class="grad">24% faster decode.</span></h1>
+    </div>
+    <div class="legend"><span><i class="sw base"></i>Shipped head</span><span><i class="sw mask"></i>Matched head</span></div>
+  </div>
+  <div class="cols" style="grid-template-columns:1.1fr 1fr;margin-top:40px">
+    <div class="col" style="padding-right:52px">
+      <div class="sec"><i>01</i>Draft agreement by step · 148 held-out sequences</div>
+      {mtp_plot(300)}
+    </div>
+    <div class="col" style="padding-left:52px">
+      <div class="sec"><i>02</i>Results · live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns</div>
+      <div style="margin-top:22px">{metrics}</div>
+    </div>
+  </div>
+  <div class="foot" style="margin-top:26px"><span>Trunk: merged v3t-mask · head: non-expert mtp.* weights tuned on its hidden states · live runs A-B-A</span><span>omp-lora</span></div>
 </div></div>"""
     return page(body, 1600, 760)
 
@@ -420,6 +472,7 @@ CHARTS = {
     "swe500-overview": overview,
     "ablation-and-mtp": ablation_mtp,
     "masking-ablation": masking_ablation,
+    "mtp-head": mtp_head,
     "social-preview": social,
 }
 
