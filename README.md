@@ -65,7 +65,7 @@ For full-precision **vLLM** serving without `--enable-lora` overhead, merge the 
 
 - **Matched MTP draft head (+24.4% tok/s):** The shipped draft head loses agreement on adapted trajectories (`0.511` acceptance); fine-tuning non-expert `mtp.*` weights against merged `v3t-mask` states lifts acceptance to `0.753` with `60/60` identical greedy output.
 
-![Ablation of teacher reasoning masking and matched MTP step agreement](docs/assets/ablation-and-mtp.png)
+![Matched MTP draft head: per-step draft agreement and live acceptance against the shipped head](docs/assets/mtp-head.png)
 
 ## Repo Overview
 
