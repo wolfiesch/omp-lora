@@ -60,6 +60,9 @@ For full-precision **vLLM** serving without `--enable-lora` overhead, merge the 
 ## Why It Works
 
 - **Masking teacher `<think>` blocks (+8 pts):** Training on the teacher's tool calls and final text while zero-masking teacher reasoning preserves Qwen4's native thinking (`76/100` vs `68/100` unmasked on stratified SWE-bench Verified, `95% CI [+1, +16]`).
+
+![Training ablation: masking the teacher's reasoning against training on it, on 100 SWE-bench Verified tasks](docs/assets/masking-ablation.png)
+
 - **Matched MTP draft head (+24.4% tok/s):** The shipped draft head loses agreement on adapted trajectories (`0.511` acceptance); fine-tuning non-expert `mtp.*` weights against merged `v3t-mask` states lifts acceptance to `0.753` with `60/60` identical greedy output.
 
 ![Ablation of teacher reasoning masking and matched MTP step agreement](docs/assets/ablation-and-mtp.png)
