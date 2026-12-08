@@ -3,3 +3,4 @@ __pycache__/
 tools/edit-validate/target/
 privacy.local.json
 .cargo/
+dist/
