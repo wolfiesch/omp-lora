@@ -1,6 +1,38 @@
 # omp-lora
 
-Training data and an agentic eval for a LoRA that teaches a local model (first target: Qwen4-35B-A3B) to drive OMP well.
+Coding-agent LoRA and matched MTP speculative-decoding draft head for **Qwen4-35B-A3B** driving stock [`oh-my-pi`](https://github.com/can1357/oh-my-pi) (OMP), plus the full open distillation, evaluation, and GGUF/oMLX export pipeline.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![HF LoRA](https://img.shields.io/badge/Hugging%20Face-omp--v3--lora-yellow.svg)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora)
+[![HF MTP Draft](https://img.shields.io/badge/Hugging%20Face-omp--v3--mtp--GGUF-yellow.svg)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF)
+[![SWE-bench Verified](https://img.shields.io/badge/SWE--bench%20Verified-372%2F500%20(74.4%25)-brightgreen.svg)](#public-lora-v3-distilled-from-an-open-weight-teacher-2026-12-08)
+
+[LoRA Weights (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) · [Matched MTP Draft (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) · [Quickstart](#quickstart) · [Full Writeup](docs/writeup.md) · [SWE-bench 500/500 Results](#public-lora-v3-distilled-from-an-open-weight-teacher-2026-12-08)
+
+## Headline Results (`v3t-mask` + Matched MTP Head, 2026-12-08)
+
+| Benchmark | Baseline | Published v3 (`v3t-mask`) | Delta |
+| --- | --- | --- | --- |
+| Full SWE-bench Verified (`500` tasks, merged bf16, fused vLLM, stock `omp/19.4.5`, `600 s`) | `299 / 500` (`59.8%`) | **`372 / 500` (`74.4%`)** | **`+14.6 pts`** (`95% CI [+10.8, +18.4]`, `+12` to `+16` on all five 100-task shards) |
+| SWE-bench Verified cost per task (wall / output tokens / timeouts) | `436.7 s` / `34,666` / `211` | **`189.0 s` / `13,765` / `33`** | **`-56.7%` wall · `-60.3%` tokens · `0` XML leaks** |
+| Apple Silicon Q4_K_M (`core` 60 + `hard` 36 runs, `llama.cpp` b12973) | `94 / 96` (`97.9%`) | **`95 / 96` (`99.0%`)** | **`-36.4%` tokens · `-33.1%` wall** (`18.8%` vs `18.3%` edit error rate in bf16) |
+| Matched MTP draft head (`60` held-out turns, `llama.cpp` Q4_K_M + `v3t-mask` A-B-A) | `0.511` accept (`41.4 tok/s` mean) | **`0.753` accept (`51.5 tok/s`)** | **`+24.15 pts` acceptance · `+24.4%` decode `tok/s`** (`60/60` identical text) |
+
+## Quickstart
+
+Requires `llama.cpp >= b12973` (`qwen4_moe` + `draft-mtp` support).
+
+```sh
+hf download wolfiesch/Qwen4-35B-A3B-omp-v3-lora Qwen4-35B-A3B-omp-v3-lora-f16.gguf --local-dir .
+hf download wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF Qwen4-35B-A3B-omp-v3-mtp-Q4_K_M.gguf --local-dir .
+
+llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf \
+  --lora Qwen4-35B-A3B-omp-v3-lora-f16.gguf \
+  -md Qwen4-35B-A3B-omp-v3-mtp-Q4_K_M.gguf \
+  -ngl 99 -ngld 99 --spec-type draft-mtp --spec-draft-n-max 3 --jinja
+```
+
+For full-precision **vLLM** serving without `--enable-lora` overhead, merge the PEFT adapter into bf16 base weights first with `python3 tools/merge_lora.py --base Qwen/Qwen4-35B-A3B --adapter <peft-dir> --out <merged-dir>`.
 
 ## Layout
 
