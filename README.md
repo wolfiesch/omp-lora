@@ -9,18 +9,11 @@ Coding-agent LoRA and matched MTP speculative-decoding draft head for **Qwen4-35
 
 [LoRA Weights (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) · [Matched MTP Draft (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) · [Quickstart](#quickstart) · [Full Writeup](docs/writeup.md) · [SWE-bench 500/500 Results](#public-lora-v3-distilled-from-an-open-weight-teacher-2026-12-08)
 
-## Headline Results (`v3t-mask` + Matched MTP Head, 2026-12-08)
-
-| Benchmark | Baseline | Published v3 (`v3t-mask`) | Delta |
-| --- | --- | --- | --- |
-| Full SWE-bench Verified (`500` tasks, merged bf16, fused vLLM, stock `omp/19.4.5`, `600 s`) | `299 / 500` (`59.8%`) | **`372 / 500` (`74.4%`)** | **`+14.6 pts`** (`95% CI [+10.8, +18.4]`, `+12` to `+16` on all five 100-task shards) |
-| SWE-bench Verified cost per task (wall / output tokens / timeouts) | `436.7 s` / `34,666` / `211` | **`189.0 s` / `13,765` / `33`** | **`-56.7%` wall · `-60.3%` tokens · `0` XML leaks** |
-| Apple Silicon Q4_K_M (`core` 60 + `hard` 36 runs, `llama.cpp` b12973) | `94 / 96` (`97.9%`) | **`95 / 96` (`99.0%`)** | **`-36.4%` tokens · `-33.1%` wall** (`18.8%` vs `18.3%` edit error rate in bf16) |
-| Matched MTP draft head (`60` held-out turns, `llama.cpp` Q4_K_M + `v3t-mask` A-B-A) | `0.511` accept (`41.4 tok/s` mean) | **`0.753` accept (`51.5 tok/s`)** | **`+24.15 pts` acceptance · `+24.4%` decode `tok/s`** (`60/60` identical text) |
+![Full 500/500 SWE-bench Verified and matched MTP benchmark overview](docs/assets/swe500-overview.png)
 
 ## Quickstart
 
-Requires `llama.cpp >= b12973` (`qwen4_moe` + `draft-mtp` support).
+Requires `llama.cpp >= b12973` (`qwen4_moe` + `draft-mtp` support). Works on Linux, Windows, and macOS:
 
 ```sh
 hf download wolfiesch/Qwen4-35B-A3B-omp-v3-lora Qwen4-35B-A3B-omp-v3-lora-f16.gguf --local-dir .
@@ -33,6 +26,15 @@ llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf \
 ```
 
 For full-precision **vLLM** serving without `--enable-lora` overhead, merge the PEFT adapter into bf16 base weights first with `python3 tools/merge_lora.py --base Qwen/Qwen4-35B-A3B --adapter <peft-dir> --out <merged-dir>`.
+
+## Headline Results (`v3t-mask` + Matched MTP Head, 2026-12-08)
+
+| Benchmark | Baseline | Published v3 (`v3t-mask`) | Delta |
+| --- | --- | --- | --- |
+| Full SWE-bench Verified (`500` tasks, merged bf16, fused vLLM, stock `omp/19.4.5`, `600 s`) | `299 / 500` (`59.8%`) | **`372 / 500` (`74.4%`)** | **`+14.6 pts`** (`95% CI [+10.8, +18.4]`, `+12` to `+16` on all five 100-task shards) |
+| SWE-bench Verified cost per task (wall / output tokens / timeouts) | `436.7 s` / `34,666` / `211` | **`189.0 s` / `13,765` / `33`** | **`-56.7%` wall · `-60.3%` tokens · `0` XML leaks** |
+| Apple Silicon Q4_K_M (`core` 60 + `hard` 36 runs, `llama.cpp` b12973) | `94 / 96` (`97.9%`) | **`95 / 96` (`99.0%`)** | **`-36.4%` tokens · `-33.1%` wall** (`18.8%` vs `18.3%` edit error rate in bf16) |
+| Matched MTP draft head (`60` held-out turns, `llama.cpp` Q4_K_M + `v3t-mask` A-B-A) | `0.511` accept (`41.4 tok/s` mean) | **`0.753` accept (`51.5 tok/s`)** | **`+24.15 pts` acceptance · `+24.4%` decode `tok/s`** (`60/60` identical text) |
 
 ## Layout
 
@@ -415,6 +417,8 @@ At bf16 the adapter's combined rate (18.8%, 21/112) matches base (18.3%, 24/131)
 | By difficulty: `<15m`, `15m–1h`, `1–4h`, `>4h` | 144/194, 146/261, 8/42, 1/3 | **160/194, 193/261, 19/42, 0/3** |
 
 Paired over all 500 tasks (10,000 bootstrap draws): `v3t-mask` minus fused base is **+14.6 percentage points** (+73 tasks; 95% CI **+10.8 to +18.4** points, +54 to +92 tasks; 87 tasks only `v3t-mask` solved, 14 only base solved, 285 both, 114 neither). Every 100-task shard improves by +12 to +16 points, the hardest multi-hour slice (`1–4 h`) jumps from 19.0% (8/42) to 45.2% (19/42), and `v3t-mask` wins or ties all 12 repositories (`django/django` 130→176/231, `sphinx` 24→31/44, `matplotlib` 17→22/34, `astropy` 12→16/22, `sympy` 50→54/75).
+
+![Ablation of teacher reasoning masking and matched MTP step agreement](docs/assets/ablation-and-mtp.png)
 
 **Matched tuned MTP draft head for `v3t-mask`.** Trained on 470 scrubbed sequences (389 base + 81 completed `v3t-mask` Mac runs; 248 train / 74 val / 148 test; 0 flagged hits in `mtp/scan_seqs.py`) against frozen hidden states extracted from merged `v3t-mask` (`train.py --train nonexpert --lr 2e-5 --kl 0.5`, best at epoch 3, 1.58 h on one H200, $9.15, `data/mtp/v3t-mask/result.json`):
 

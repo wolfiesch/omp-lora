@@ -17,6 +17,8 @@ Qwen4-35B-A3B already completes small OMP coding tasks: base passes 93 of 96 liv
 | Public LoRA v3, Mac suites | Q4_K_M: core 59/60 vs 58/60 (-46% tokens), hard 36/36 vs 36/36 (-31% tokens), edit errors 21%/37% vs 10%/15%; bf16: core+hard edit errors 18.8% vs 18.3% (core 8.5% vs 12.1%) | llama.cpp Q4_K_M (96 runs/arm) and vLLM bf16 (96 runs/arm) |
 | Tuned MTP draft heads (base & v3) | base head: live acceptance 0.513 to 0.747, decode +19% to +27%; v3-matched head on `v3t-mask`: acceptance 0.511 to 0.753, decode +24.4% vs A-B-A mean (51.5 vs 46.1 / 36.7 tok/s) | M5 Pro 64 GB, llama.cpp Q4_K_M, 60 held-out turns greedy replay (60/60 identical text) |
 
+![Full 500/500 SWE-bench Verified and matched MTP benchmark overview](assets/swe500-overview.png)
+
 ## 1. The pipeline
 
 1. `extract.py` turns OMP session logs into tool-calling segments: active branch only, compactions split into segments that replay the kept tail as context, secrets scrubbed, home directories replaced with `~`, sessions that touch personal-account tools dropped whole.
@@ -83,6 +85,8 @@ Section 3's diagnosis points at the fix: train on what Qwen4 itself does when it
 - **An open-weight teacher (v3).** Replacing base's own trajectories with an MIT-licensed teacher, DeepSeek-V4.1-Flash, on the same harness and a larger pool (880 SWE-smith tasks from 22 repos plus 100 mutation tasks, about $29.26 of API calls) changed the outcome. The teacher resolved 66% of the SWE-smith tasks (85% of the mutation tasks); 1,743 windows from its passing rollouts trained two arms (12.10 dollars of H200 training per arm). On the 100-task stratified sample, masking the teacher's reasoning (`v3t-mask`) resolved 76 of 100 against 61 for fused base (+15 points, 95% CI +6 to +24) while training on teacher thoughts (`v3t-think`) reached 68 (-8 points against mask, CI -16 to -1). Extending the comparison across all 500 SWE-bench Verified tasks (59.8% → 74.4%, +73 tasks, 95% CI +10.8 to +18.4 points) held on every 100-task shard (+12 to +16 points), cut empty patches from 124 to 5, timeouts from 211 to 33, mean output tokens by 60.3% (34,666 to 13,765), and mean wall time by 56.7% (437 s to 189 s), with 0 XML leaks across all 500 tasks. Against base on the same Mac Q4_K_M suites `v3t-mask` passed 59/60 core and 36/36 hard with 36.4% fewer tokens and 33.1% less wall time; rejected placeholder-tag edit retries rose at Q4_K_M (21%/37% vs 10%/15% base, costing 0 tasks) but disappeared back to base parity under bf16 vLLM (18.8% vs 18.3% combined; 8.5% vs 12.1% on core). A matched tuned MTP draft head trained against merged `v3t-mask` ($9.15) lifted live Q4_K_M draft acceptance from 0.511 to 0.753 (+24.15 pts, 60/60 identical text) and decode speed by +24.4% against the A-B-A shipped baseline. Both the LoRA and its matched MTP draft head are published on Hugging Face (links in the README).
 
 The public adapters carry no private material by construction. Rejection-sampled SFT on base's own trajectories landed within run noise of base on SWE-bench Verified (58 and 61 of 100 against a fused base at 61). Distilling a stronger open-weight teacher's actions while masking its reasoning on the exact same harness gave a +14.6 point lift across all 500 SWE-bench Verified tasks (299 to 372) at less than half the tokens and wall time, and stacks cleanly with speculative decoding via the matched MTP draft head.
+
+![Ablation of teacher reasoning masking and matched MTP step agreement](assets/ablation-and-mtp.png)
 
 ## 7. A better draft head instead of a second adapter
 
