@@ -345,6 +345,8 @@ v3 swaps the rejection-sampled base trajectories of `pv2` for an MIT-licensed te
 
 Paired over tasks (95% bootstrap CI): `v3t-mask` minus base +15 points (+6 to +24; 19 tasks only it solved, 4 only base solved), `v3t-think` minus base +7 points (-2 to +16; 15 against 8), `v3t-think` minus `v3t-mask` -8 points (-16 to -1). Most of the gain comes from finishing inside the budget: `v3t-mask` writes 60% fewer output tokens, and 8 of its tasks hit the 600 s budget against 36 for base. The teacher's reasoning does not transfer well at this data size; training on it costs 8 points and 23% more wall time than masking it. The teacher may have seen Verified's public repositories during pretraining; the 22 SWE-smith training repos share none with Verified.
 
+![Training ablation: masking the teacher's reasoning against training on it, on 100 SWE-bench Verified tasks](assets/masking-ablation.png)
+
 | Mac, Q4_K_M + shipped MTP draft, 3 rounds, alternating | base | `v3t-mask` | `v3t-think` |
 | --- | --- | --- | --- |
 | core suite (20 tasks) | 58 / 60 | 59 / 60 | 58 / 60 |
@@ -384,8 +386,6 @@ At bf16 the adapter's combined rate (18.8%, 21/112) matches base (18.3%, 24/131)
 
 Paired over all 500 tasks (10,000 bootstrap draws): `v3t-mask` minus fused base is **+14.6 percentage points** (+73 tasks; 95% CI **+10.8 to +18.4** points, +54 to +92 tasks; 87 tasks only `v3t-mask` solved, 14 only base solved, 285 both, 114 neither). Every 100-task shard improves by +12 to +16 points, the hardest multi-hour slice (`1–4 h`) jumps from 19.0% (8/42) to 45.2% (19/42), and `v3t-mask` wins or ties all 12 repositories (`django/django` 130→176/231, `sphinx` 24→31/44, `matplotlib` 17→22/34, `astropy` 12→16/22, `sympy` 50→54/75).
 
-![Ablation of teacher reasoning masking and matched MTP step agreement](docs/assets/ablation-and-mtp.png)
-
 **Matched tuned MTP draft head for `v3t-mask`.** Trained on 470 scrubbed sequences (389 base + 81 completed `v3t-mask` Mac runs; 248 train / 74 val / 148 test; 0 flagged hits in `mtp/scan_seqs.py`) against frozen hidden states extracted from merged `v3t-mask` (`train.py --train nonexpert --lr 2e-5 --kl 0.5`, best at epoch 3, 1.58 h on one H200, $9.15, `data/mtp/v3t-mask/result.json`):
 
 | Matched MTP head (`v3t-mask` trunk) | Shipped head | Matched tuned head | Gain |
@@ -394,6 +394,8 @@ Paired over all 500 tasks (10,000 bootstrap draws): `v3t-mask` minus fused base 
 | Offline test tokens / draft round | 2.42 | **2.96** | +22.4% (step 2/3: .538/.299 → .809/.754) |
 | Mac live acceptance (`llama-b12973` Q4_K_M + LoRA, 60 turns) | 0.5114 | **0.7528** | +24.15 pts (CI +22.1 to +26.3), 60/60 identical text |
 | Mac live decode speed (A-B-A: before / matched / after) | 46.05 / 36.68 tok/s | **51.47 tok/s** | +11.8% cold / +40.3% warmed (+24.4% vs A-B-A mean) |
+
+![Matched MTP draft head: per-step draft agreement and live acceptance against the shipped head](assets/mtp-head.png)
 
 Exported to GGUF (`BF16`, `Q8_0`, `Q4_K_M`; `export.py verify` confirms 32/32 tensors and exact quant layout) and oMLX (`data/mtp/omlx/Qwen4-35B-A3B-oQ4e-mtp-v3t-mask`). Published: [wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) and [wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF).
 

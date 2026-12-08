@@ -17,7 +17,7 @@ Qwen4-35B-A3B already completes small OMP coding tasks: base passes 93 of 96 liv
 | Public LoRA v3, Mac suites | Q4_K_M: core 59/60 vs 58/60 (-46% tokens), hard 36/36 vs 36/36 (-31% tokens), edit errors 21%/37% vs 10%/15%; bf16: core+hard edit errors 18.8% vs 18.3% (core 8.5% vs 12.1%) | llama.cpp Q4_K_M (96 runs/arm) and vLLM bf16 (96 runs/arm) |
 | Tuned MTP draft heads (base & v3) | base head: live acceptance 0.513 to 0.747, decode +19% to +27%; v3-matched head on `v3t-mask`: acceptance 0.511 to 0.753, decode +24.4% vs A-B-A mean (51.5 vs 46.1 / 36.7 tok/s) | M5 Pro 64 GB, llama.cpp Q4_K_M, 60 held-out turns greedy replay (60/60 identical text) |
 
-![Full 500/500 SWE-bench Verified and matched MTP benchmark overview](assets/swe500-overview.png)
+![Full 500/500 SWE-bench Verified benchmark overview](assets/swe500-overview.png)
 
 ## 1. The pipeline
 
@@ -86,7 +86,9 @@ Section 3's diagnosis points at the fix: train on what Qwen4 itself does when it
 
 The public adapters carry no private material by construction. Rejection-sampled SFT on base's own trajectories landed within run noise of base on SWE-bench Verified (58 and 61 of 100 against a fused base at 61). Distilling a stronger open-weight teacher's actions while masking its reasoning on the exact same harness gave a +14.6 point lift across all 500 SWE-bench Verified tasks (299 to 372) at less than half the tokens and wall time, and stacks cleanly with speculative decoding via the matched MTP draft head.
 
-![Ablation of teacher reasoning masking and matched MTP step agreement](assets/ablation-and-mtp.png)
+![Training ablation: masking the teacher's reasoning against training on it, on 100 SWE-bench Verified tasks](assets/masking-ablation.png)
+
+![Matched MTP draft head: per-step draft agreement and live acceptance against the shipped head](assets/mtp-head.png)
 
 ## 7. A better draft head instead of a second adapter
 

@@ -9,7 +9,7 @@ Coding-agent LoRA and matched MTP speculative-decoding draft head for **Qwen4-35
 
 [LoRA Weights (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) · [Matched MTP Draft (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) · [SFT Dataset (HF)](https://huggingface.co/datasets/wolfiesch/omp-v3-sft-deepseek-flash) · [Quickstart](#quickstart) · [Full Writeup](docs/writeup.md) · [Pipeline & Experiment Log](docs/pipeline.md)
 
-![Full 500/500 SWE-bench Verified and matched MTP benchmark overview](docs/assets/swe500-overview.png)
+![Full 500/500 SWE-bench Verified benchmark overview](docs/assets/swe500-overview.png)
 
 ## Quickstart
 
