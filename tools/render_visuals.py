@@ -537,8 +537,12 @@ async def render_video(browser, name: str, html: str, hold: float) -> None:
     intro_ms = await pg.evaluate(CHOREOGRAPHY)
     out = VIDEO_DIR / f"{name}.mp4"
     with tempfile.TemporaryDirectory() as tmp:
-        for i in range(math.ceil((intro_ms + 250) * FPS / 1000)):
-            await pg.evaluate("t => window.__seek(t)", i * 1000 / FPS)
+        # Frame 0 is the finished card, so X's thumbnail (the first frame) is never the empty card.
+        times = [intro_ms] + [
+            i * 1000 / FPS for i in range(math.ceil((intro_ms + 250) * FPS / 1000))
+        ]
+        for i, t in enumerate(times):
+            await pg.evaluate("t => window.__seek(t)", t)
             await pg.screenshot(path=f"{tmp}/{i:05d}.png")
         # The last frame is cloned for the hold; bitrate caps keep the intro inside X's upload limits.
         vf = (
