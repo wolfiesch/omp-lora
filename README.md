@@ -5,7 +5,7 @@ Coding-agent LoRA and matched MTP speculative-decoding draft head for **Qwen4-35
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![HF LoRA](https://img.shields.io/badge/Hugging%20Face-omp--v3--lora-yellow.svg)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora)
 [![HF MTP Draft](https://img.shields.io/badge/Hugging%20Face-omp--v3--mtp--GGUF-yellow.svg)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF)
-[![SWE-bench Verified](https://img.shields.io/badge/SWE--bench%20Verified-372%2F500%20(74.4%25)-brightgreen.svg)](#headline-results)
+[![SWE-bench Verified](https://img.shields.io/badge/SWE--bench%20Verified-75.0%25%20at%203.5x%20fewer%20tokens-brightgreen.svg)](#headline-results)
 
 [LoRA Weights (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) · [Matched MTP Draft (HF)](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF) · [SFT Dataset (HF)](https://huggingface.co/datasets/wolfiesch/omp-v3-sft-deepseek-flash) · [Quickstart](#quickstart) · [Full Writeup](docs/writeup.md) · [Pipeline & Experiment Log](docs/pipeline.md)
 
@@ -50,12 +50,18 @@ For full-precision **vLLM** serving without `--enable-lora` overhead, merge the 
 
 ## Headline Results
 
+On all 500 SWE-bench Verified tasks, the adapter solves as many tasks as the base model while writing **3.5x fewer output tokens**. With at most 250 model requests per task and no time limit (the step cap of the SWE-bench bash-only leaderboard), it resolves `375 / 500` against base's `370 / 500`, uses `71%` fewer output tokens, and never submits an empty patch.
+
 | Benchmark | Baseline | Published v3 (`v3t-mask`) | Delta |
 | --- | --- | --- | --- |
-| Full SWE-bench Verified (`500` tasks, merged bf16, fused vLLM, stock `omp/19.4.5`, `600 s`) | `299 / 500` (`59.8%`) | **`372 / 500` (`74.4%`)** | **`+14.6 pts`** (`95% CI [+10.8, +18.4]`, `+12` to `+16` on all five 100-task shards) |
-| SWE-bench Verified cost per task (wall / output tokens / timeouts) | `436.7 s` / `34,666` / `211` | **`189.0 s` / `13,765` / `33`** | **`-56.7%` wall · `-60.3%` tokens · `0` XML leaks** |
+| SWE-bench Verified cost per task (`500` tasks, `250` requests, no time limit): output tokens / model requests / empty patches | `48,559` / `46.2` / `15` | **`14,058` / `39.2` / `0`** | **`-71.0%` tokens (`3.5x` fewer) · `-15.0%` requests** |
+| SWE-bench Verified resolved (`500` tasks, merged bf16, fused vLLM, stock `omp/19.4.5`, `250` requests, no time limit) | `370 / 500` (`74.0%`) | **`375 / 500` (`75.0%`)** | `+1.0 pts` (`95% CI [-2.0, +4.0]`) |
+| SWE-bench Verified under a `600 s` limit per task: wall / output tokens / timeouts | `436.7 s` / `34,666` / `211` | **`189.0 s` / `13,765` / `33`** | **`-56.7%` wall · `-60.3%` tokens · `0` XML leaks** |
+| SWE-bench Verified resolved under a `600 s` limit per task | `299 / 500` (`59.8%`) | **`372 / 500` (`74.4%`)** | **`+14.6 pts`** (`95% CI [+10.8, +18.4]`) |
 | Apple Silicon Q4_K_M (`core` 60 + `hard` 36 runs, `llama.cpp` b12973) | `94 / 96` (`97.9%`) | **`95 / 96` (`99.0%`)** | **`-36.4%` tokens · `-33.1%` wall** (`18.8%` vs `18.3%` edit error rate in bf16) |
 | Matched MTP draft head (`60` held-out turns, `llama.cpp` Q4_K_M + `v3t-mask` A-B-A) | `0.511` accept (`41.4 tok/s` mean) | **`0.753` accept (`51.5 tok/s`)** | **`+24.15 pts` acceptance · `+24.4%` decode `tok/s`** (`60/60` identical text) |
+
+**What the 600 s result measures.** Under the 600 s limit the base model timed out on 211 tasks, so most of the `+14.6`-point gap is speed. Rerunning every task that ended within 3 s of the limit (214 base, 34 adapter) with a 250-request cap and no time limit lifted base from 299 to 370 and the adapter from 372 to 375. One task per arm reached the 250-request cap. Both arms solve 343 tasks; 32 are solved only with the adapter and 27 only by base. The rerun used the same omp binary, prompt, images and scoring as the 600 s runs (`swe/run_arm.py --max-time 0 --max-steps 250`).
 
 ## Why It Works
 

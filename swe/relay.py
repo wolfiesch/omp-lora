@@ -72,6 +72,8 @@ def make_handler(
     api_key: str | None = None,
     extra_body: dict | None = None,
     retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
+    max_requests: int = 0,
+    step_counts: dict[str, int] | None = None,
 ):
     up = urlsplit(upstream)
     if up.scheme not in {"http", "https"} or not up.hostname:
@@ -84,6 +86,7 @@ def make_handler(
     )
     lock = threading.Lock()
     captured: dict[str, dict] = {}
+    step_counts = {} if step_counts is None else step_counts
     if capture_dir is not None:
         capture_dir.mkdir(parents=True, exist_ok=True)
 
@@ -152,6 +155,13 @@ def make_handler(
                         body = body | extra_body
                 body["model"] = serve_model
                 raw = json.dumps(body).encode()
+            if max_requests and api_path.endswith("chat/completions"):
+                with lock:
+                    step_counts[key] = step_counts.get(key, 0) + 1
+                    over = step_counts[key] > max_requests
+                if over:
+                    log({"ts": round(time.time(), 3), "key": key, "path": api_path, "status": 400, "denied": "step_limit"})
+                    return self._deny(400, f"step limit reached: {max_requests} model requests for this task")
             t0 = time.monotonic()
             row = {
                 "ts": round(time.time(), 3),
@@ -248,7 +258,8 @@ def make_handler(
 
 
 class Relay:
-    """Threaded relay bound to `host`; `port=0` picks a free one."""
+    """Threaded relay bound to `host`; `port=0` picks a free one. `max_requests` caps chat completions per task
+    key (0 = no cap); `step_counts` holds the count per key, refused requests included."""
 
     def __init__(
         self,
@@ -261,8 +272,10 @@ class Relay:
         api_key: str | None = None,
         extra_body: dict | None = None,
         retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
+        max_requests: int = 0,
     ):
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.step_counts: dict[str, int] = {}
         self.server = ThreadingHTTPServer(
             (host, port),
             make_handler(
@@ -273,6 +286,8 @@ class Relay:
                 api_key=api_key,
                 extra_body=extra_body,
                 retry_delays=retry_delays,
+                max_requests=max_requests,
+                step_counts=self.step_counts,
             ),
         )
         self.server.daemon_threads = True

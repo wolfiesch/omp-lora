@@ -33,31 +33,36 @@ ASSETS = ROOT / "docs" / "assets"
 VIDEO_DIR = ROOT / "dist" / "video"
 VIDEO_W, FPS = 1920, 60
 
-# README "Full 500/500 SWE-bench Verified" table and the paragraph under it.
+# README "Headline Results" table and the paragraph under it. "steps" is the leaderboard-style setting
+# (at most 250 model requests per task, no time limit); "clock" is the same tasks with 600 s per task.
 SWE500 = {
-    "base": (299, 500),
-    "mask": (372, 500),
-    "delta_pts": 14.6,
-    "ci": (10.8, 18.4),
-    "only_mask": 87,
-    "only_base": 14,
-    "shards": [
-        ("tasks-100", 61, 76),
-        ("shard 0", 59, 71),
-        ("shard 1", 62, 78),
-        ("shard 2", 52, 67),
-        ("shard 3", 65, 80),
-    ],
+    "steps": {
+        "base": (370, 500),
+        "mask": (375, 500),
+        "delta_pts": 1.0,
+        "ci": (-2.0, 4.0),
+        "only_mask": 32,
+        "only_base": 27,
+    },
+    "clock": {
+        "base": (299, 500),
+        "mask": (372, 500),
+        "delta_pts": 14.6,
+        "timeouts": 211,
+    },
     "cost": [
-        ("Output tokens per task", 34666, 13765, "{:,}"),
+        ("Output tokens per task", 48559, 14058, "{:,}"),
+        ("Model requests per task", 46.2, 39.2, "{:.1f}"),
+        ("Tasks with an empty patch", 15, 0, "{:,}"),
+    ],
+    "clock_cost": [
         ("Wall time per task", 436.7, 189.0, "{:.0f} s"),
         ("Tasks that hit the 600 s limit", 211, 33, "{:,}"),
-        ("Tasks with an empty patch", 124, 5, "{:,}"),
     ],
     "difficulty": [
-        ("< 15 min", 194, 144, 160),
-        ("15 min – 1 h", 261, 146, 193),
-        ("1 – 4 h", 42, 8, 19),
+        ("< 15 min", 194, 159, 159),
+        ("15 min – 1 h", 261, 193, 197),
+        ("1 – 4 h", 42, 17, 18),
     ],
 }
 
@@ -140,44 +145,13 @@ def pct(n: int, d: int) -> float:
     return 100 * n / d
 
 
-def overview() -> str:
-    s = SWE500
-    b, m = pct(*s["base"]), pct(*s["mask"])
-    lo, hi = 45, 85  # shard axis, percent
-
-    def x(v: float) -> float:
-        return 100 * (v - lo) / (hi - lo)
-
-    ticks = (50, 60, 70, 80)
-    lines = "".join(
-        f"<div style='position:absolute;left:{x(t)}%;top:-18px;bottom:-18px;width:1px;background:var(--rule)'></div>"
-        for t in ticks
-    )
-    labels = "".join(
-        f"<div class='num' style='position:absolute;left:{x(t)}%;top:30px;transform:translateX(-50%);"
-        f"font-size:11px;color:var(--ghost)'>{t}%</div>"
-        for t in ticks
-    )
-    shard_rows = ""
-    for i, (name, bv, mv) in enumerate(s["shards"]):
-        axis = lines + (labels if i == len(s["shards"]) - 1 else "")
-        shard_rows += f"""
-        <div class="rv" style="display:grid;grid-template-columns:96px 1fr 120px 52px;align-items:center;gap:18px;height:50px">
-          <div style="font-size:15px;color:var(--dim)">{name}</div>
-          <div style="position:relative;height:14px">{axis}
-            <div class="seg" style="position:absolute;top:6px;height:2px;left:{x(bv)}%;width:{x(mv) - x(bv)}%;background:linear-gradient(90deg,oklch(100% 0 0/.25),#ed4abf)"></div>
-            <div style="position:absolute;top:0;left:calc({x(bv)}% - 7px);width:14px;height:14px;border-radius:50%;background:#000;border:2px solid oklch(100% 0 0/.45)"></div>
-            <div class="dot-m" data-from="calc({x(bv)}% - 7px)" style="position:absolute;top:0;left:calc({x(mv)}% - 7px);width:14px;height:14px;border-radius:50%;background:var(--brand);box-shadow:0 0 14px oklch(70% .24 340/.6)"></div>
-          </div>
-          <div class="num" style="text-align:right"><span style="color:var(--faint)">{bv}</span> → <span style="color:var(--fg)">{mv}</span> / 100</div>
-          <div class="delta">+{mv - bv}</div>
-        </div>"""
-
-    cost_rows = ""
-    for label, bv, mv, fmt in s["cost"]:
+def change_rows(rows: list[tuple[str, float, float, str]]) -> str:
+    """Base-to-adapter reductions: label and values above a base bar and an adapter bar, percent change beside."""
+    out = ""
+    for label, bv, mv, fmt in rows:
         ratio = 100 * mv / bv
         change = 100 * (mv - bv) / bv
-        cost_rows += f"""
+        out += f"""
         <div class="rv" style="display:grid;grid-template-columns:1fr 72px;column-gap:18px;row-gap:9px;align-items:center">
           <div style="display:flex;justify-content:space-between;align-items:baseline">
             <span style="font-size:15px;color:var(--dim)">{label}</span>
@@ -189,19 +163,53 @@ def overview() -> str:
             <div class="track" style="height:7px"><div class="bar mask" style="width:{ratio}%"></div></div>
           </div>
         </div>"""
+    return out
 
-    diff_rows = ""
-    for label, n, bv, mv in s["difficulty"]:
-        bp, mp = pct(bv, n), pct(mv, n)
-        diff_rows += f"""
-        <div class="rv" style="display:grid;grid-template-columns:128px 1fr 150px;gap:18px;align-items:center">
-          <div><div style="font-size:15px;color:var(--dim)">{label}</div><div class="num" style="font-size:11.5px;color:var(--ghost)">{n} tasks</div></div>
+
+def pair_rows(rows: list[tuple[str, str, float, float, str]]) -> str:
+    """Base and adapter percentages on a 0-100 scale: (label, note, base %, adapter %, delta text)."""
+    out = ""
+    for label, note, bp, mp, delta in rows:
+        out += f"""
+        <div class="rv" style="display:grid;grid-template-columns:200px 1fr 136px 52px;gap:18px;align-items:center">
+          <div><div style="font-size:15px;color:var(--dim)">{label}</div><div class="num" style="font-size:11.5px;color:var(--ghost)">{note}</div></div>
           <div style="display:flex;flex-direction:column;gap:5px">
             <div class="track" style="height:7px"><div class="bar base" style="width:{bp}%"></div></div>
             <div class="track" style="height:7px"><div class="bar mask" style="width:{mp}%"></div></div>
           </div>
-          <div class="num" style="text-align:right"><span style="color:var(--faint)">{bp:.0f}%</span> → <span style="color:var(--fg)">{mp:.0f}%</span></div>
+          <div class="num" style="text-align:right"><span style="color:var(--faint)">{bp:.1f}%</span> → <span style="color:var(--fg)">{mp:.1f}%</span></div>
+          <div class="delta">{delta}</div>
         </div>"""
+    return out
+
+
+def overview() -> str:
+    s, st, cl = SWE500, SWE500["steps"], SWE500["clock"]
+    _, tok_base, tok_mask, _ = s["cost"][0]
+    settings = pair_rows(
+        [
+            (
+                "250 requests",
+                "no time limit",
+                pct(*st["base"]),
+                pct(*st["mask"]),
+                f"+{st['delta_pts']:.1f}",
+            ),
+            (
+                "600 s per task",
+                f"base timed out on {cl['timeouts']}",
+                pct(*cl["base"]),
+                pct(*cl["mask"]),
+                f"+{cl['delta_pts']:.1f}",
+            ),
+        ]
+    )
+    diff_rows = pair_rows(
+        [
+            (label, f"{n} tasks", pct(bv, n), pct(mv, n), f"{mv - bv:+d}")
+            for label, n, bv, mv in s["difficulty"]
+        ]
+    )
 
     body = f"""
 <div class="card"><div class="inner" style="padding:52px 60px 34px">
@@ -209,38 +217,33 @@ def overview() -> str:
     <div>
       <div class="eyebrow"><span class="dot"></span>omp-lora v3 <span style="color:var(--ghost)">/</span> SWE-bench Verified, all 500 tasks</div>
       <h1 style="font-size:42px;margin-top:16px">Qwen4-35B-A3B <span style="color:var(--faint)">+</span> <span class="grad">omp v3 LoRA</span></h1>
-      <div class="sub" style="margin-top:10px">Merged bf16 on vLLM · stock oh-my-pi 19.4.5 · 600 s per task</div>
+      <div class="sub" style="margin-top:10px">Merged bf16 on vLLM · stock oh-my-pi 19.4.5 · at most 250 model requests per task, no time limit</div>
     </div>
     <div class="legend"><span><i class="sw base"></i>Base model</span><span><i class="sw mask"></i>v3t-mask adapter</span></div>
   </div>
   <div class="cols" style="grid-template-columns:1fr 1fr;margin-top:38px">
     <div class="col" style="padding-right:52px">
-      <div class="sec"><i>01</i>Resolved</div>
+      <div class="sec"><i>01</i>Cost per task</div>
       <div class="rv" style="display:flex;align-items:flex-end;gap:30px;margin-top:20px">
-        <div>
-          <div class="grad count" style="font-size:104px;font-weight:600;letter-spacing:-.05em;line-height:.9">{m:.1f}%</div>
-          <div class="num" style="margin-top:12px">{s["mask"][0]} / {s["mask"][1]} tasks</div>
-        </div>
-        <div style="padding-bottom:4px">
-          <div class="count" style="font-size:40px;font-weight:500;letter-spacing:-.04em;color:var(--faint);line-height:1">{b:.1f}%</div>
-          <div class="num" style="margin-top:12px;color:var(--faint)">base, {s["base"][0]} / {s["base"][1]}</div>
-        </div>
+        <div class="grad count" style="font-size:104px;font-weight:600;letter-spacing:-.05em;line-height:.9">{tok_base / tok_mask:.1f}×</div>
+        <div style="padding-bottom:6px;font-size:22px;font-weight:500;letter-spacing:-.02em;color:var(--dim);line-height:1.25">fewer output tokens<br><span style="color:var(--faint)">for the same solve rate</span></div>
       </div>
-      <div class="rv" style="margin-top:22px;font-size:15px;color:var(--dim);line-height:1.6">
-        <span style="color:var(--magenta);font-weight:600">+{s["delta_pts"]} points</span>, 95% CI +{s["ci"][0]} to +{s["ci"][1]}.
-        {s["only_mask"]} tasks solved only with the adapter, {s["only_base"]} only by base.
-      </div>
-      <div class="sec" style="margin-top:34px">Every 100-task shard improves</div>
-      <div style="margin-top:10px">{shard_rows}</div>
+      <div style="display:flex;flex-direction:column;gap:22px;margin-top:30px">{change_rows(s["cost"])}</div>
+      <div class="sec" style="margin-top:34px">Same tasks, 600 s per task</div>
+      <div style="display:flex;flex-direction:column;gap:22px;margin-top:22px">{change_rows(s["clock_cost"])}</div>
     </div>
     <div class="col" style="padding-left:52px">
-      <div class="sec"><i>02</i>Cost per task</div>
-      <div style="display:flex;flex-direction:column;gap:22px;margin-top:24px">{cost_rows}</div>
+      <div class="sec"><i>02</i>Resolved of 500</div>
+      <div style="display:flex;flex-direction:column;gap:22px;margin-top:24px">{settings}</div>
+      <div class="rv" style="margin-top:22px;font-size:15px;color:var(--dim);line-height:1.6">
+        With no time limit the adapter matches base: <span style="color:var(--magenta);font-weight:600">+{st["delta_pts"]:.1f} point</span>, 95% CI {st["ci"][0]:+.1f} to {st["ci"][1]:+.1f}.
+        The 600 s gap is mostly base running out of time.
+      </div>
       <div class="sec" style="margin-top:36px"><i>03</i>Resolved by estimated fix time</div>
       <div style="display:flex;flex-direction:column;gap:18px;margin-top:22px">{diff_rows}</div>
     </div>
   </div>
-  <div class="foot" style="margin-top:20px"><span>Paired bootstrap over 500 tasks, 10,000 draws</span><span>omp-lora</span></div>
+  <div class="foot" style="margin-top:20px"><span>Paired bootstrap over 500 tasks, 10,000 draws · {st["only_mask"]} tasks solved only with the adapter, {st["only_base"]} only by base</span><span>omp-lora</span></div>
 </div></div>"""
     return page(body, 1600, 840)
 
@@ -362,7 +365,7 @@ def masking_ablation() -> str:
 
     Wall times are the README v3t 100-task table's "Mean turns / mean wall" row.
     """
-    b, m = pct(*SWE500["base"]), pct(*SWE500["mask"])
+    b, m = pct(*SWE500["clock"]["base"]), pct(*SWE500["clock"]["mask"])
     stats = stat_row(
         [
             (
@@ -397,33 +400,39 @@ def masking_ablation() -> str:
 
 
 def social() -> str:
-    s = SWE500
-    m, b = pct(*s["mask"]), pct(*s["base"])
+    s, st = SWE500, SWE500["steps"]
     _, tok_base, tok_mask, _ = s["cost"][0]
     rows = bar_rows(
         [
-            ("Base, no adapter", "Qwen4-35B-A3B, fused bf16", b, f"{b:.1f}%", False),
+            (
+                "Base, no adapter",
+                "Qwen4-35B-A3B, fused bf16",
+                100,
+                f"{tok_base / 1000:.1f}k",
+                False,
+            ),
             (
                 "v3t-mask",
                 "Teacher actions trained, reasoning masked",
-                m,
-                f"{m:.1f}%",
+                tok_mask / tok_base * 100,
+                f"{tok_mask / 1000:.1f}k",
                 True,
             ),
         ],
         300,
         96,
     )
+    m, b = pct(*st["mask"]), pct(*st["base"])
     # Decode speeds are the README headline MTP row.
     stats = stat_row(
         [
             (
-                f"<span class='grad'>+{s['delta_pts']} pts</span>",
-                f"over base, 95% CI +{s['ci'][0]} to +{s['ci'][1]}",
+                f"<span style='color:var(--faint);font-weight:500'>{b:.1f}%</span> → <span class='grad'>{m:.1f}%</span>",
+                f"resolved, 95% CI {st['ci'][0]:+.1f} to {st['ci'][1]:+.1f} pts",
             ),
             (
-                f"<span style='color:var(--faint);font-weight:500'>{tok_base / 1000:.1f}k</span> → <span class='grad'>{tok_mask / 1000:.1f}k</span>",
-                f"output tokens per task, −{100 * (1 - tok_mask / tok_base):.0f}%",
+                "<span class='grad'>0</span>",
+                f"empty patches, against {s['cost'][2][1]} for base",
             ),
             (
                 "<span style='color:var(--faint);font-weight:500'>41.4</span> → <span class='grad'>51.5 tok/s</span>",
@@ -438,16 +447,16 @@ def social() -> str:
     <div class="legend"><span><i class="sw base"></i>Comparison</span><span><i class="sw mask"></i>Published</span></div>
   </div>
   <div class="rv" style="margin-top:34px;display:flex;align-items:flex-end;gap:34px">
-    <div class="grad count" style="font-size:128px;font-weight:600;letter-spacing:-.055em;line-height:.85">{m:.1f}%</div>
+    <div class="grad count" style="font-size:128px;font-weight:600;letter-spacing:-.055em;line-height:.85">{tok_base / tok_mask:.1f}×</div>
     <div style="padding-bottom:8px">
-      <h1 style="font-size:32px">SWE-bench Verified</h1>
+      <h1 style="font-size:32px">fewer tokens, same SWE-bench Verified score</h1>
       <div style="font-size:17px;color:var(--faint);margin-top:8px">Qwen4-35B-A3B + omp v3 LoRA, a coding-agent adapter for stock oh-my-pi</div>
     </div>
   </div>
-  <div class="sec" style="margin-top:38px"><i>01</i>Resolved of all 500 tasks · merged bf16, 600 s per task</div>
+  <div class="sec" style="margin-top:38px"><i>01</i>Output tokens per task · all 500 tasks, 250 requests, no time limit</div>
   <div style="display:flex;flex-direction:column;gap:18px;margin-top:22px">{rows}</div>
   <div style="display:flex;margin-top:auto;margin-left:-28px">{stats}</div>
-  <div class="foot" style="margin-top:24px"><span>Stock oh-my-pi 19.4.5 · MTP live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns</span><span>omp-lora</span></div>
+  <div class="foot" style="margin-top:24px"><span>Merged bf16, stock oh-my-pi 19.4.5 · MTP live: llama.cpp b12973, Q4_K_M + LoRA, 60 turns</span><span>omp-lora</span></div>
 </div></div>"""
     return page(body, 1280, 640)
 
