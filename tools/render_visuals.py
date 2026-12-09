@@ -365,7 +365,7 @@ def masking_ablation() -> str:
 
     Wall times are the README v3t 100-task table's "Mean turns / mean wall" row.
     """
-    b, m = pct(*SWE500["clock"]["base"]), pct(*SWE500["clock"]["mask"])
+    _, tok_base, tok_mask, _ = SWE500["cost"][0]
     stats = stat_row(
         [
             (
@@ -377,8 +377,8 @@ def masking_ablation() -> str:
                 "mean wall time per task, v3t-think to v3t-mask",
             ),
             (
-                f"<span style='color:var(--faint);font-weight:500'>{b:.1f}%</span> → <span class='grad'>{m:.1f}%</span>",
-                "all 500 SWE-bench Verified tasks, base to v3t-mask",
+                f"<span style='color:var(--faint);font-weight:500'>{tok_base / 1000:.1f}k</span> → <span class='grad'>{tok_mask / 1000:.1f}k</span>",
+                "output tokens per task, all 500 Verified tasks, base to v3t-mask",
             ),
         ]
     )
@@ -394,7 +394,7 @@ def masking_ablation() -> str:
   <div class="sec" style="margin-top:40px"><i>01</i>Training data · resolved of 100 SWE-bench Verified tasks</div>
   <div style="display:flex;flex-direction:column;gap:30px;margin-top:30px">{bar_rows([(n, d, v, str(v), o) for n, d, v, o in ABLATION], 380, 64)}</div>
   <div style="display:flex;margin-top:auto;margin-left:-28px">{stats}</div>
-  <div class="foot" style="margin-top:30px"><span>v3t arms: Qwen4-35B-A3B LoRA trained on this dataset · merged bf16, stock oh-my-pi 19.4.5, 600 s per task</span><span>omp-lora</span></div>
+  <div class="foot" style="margin-top:30px"><span>v3t arms: Qwen4-35B-A3B LoRA trained on this dataset · merged bf16, stock oh-my-pi 19.4.5 · bars 600 s per task, tokens 250 requests and no time limit</span><span>omp-lora</span></div>
 </div></div>"""
     return page(body, 1600, 720)
 
