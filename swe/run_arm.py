@@ -238,22 +238,15 @@ def run_task(
         timed_out = False
         with events_path.open("w") as fh:
             try:
+                limit = (
+                    ["timeout", "-k", "15", str(args.max_time + 120)]
+                    if args.max_time
+                    else []
+                )
                 proc = sh(
-                    [
-                        "docker",
-                        "exec",
-                        *env_args,
-                        "-w",
-                        "/testbed",
-                        name,
-                        "timeout",
-                        "-k",
-                        "15",
-                        str(args.max_time + 120),
-                        *cmd,
-                    ],
+                    ["docker", "exec", *env_args, "-w", "/testbed", name, *limit, *cmd],
                     out=fh,
-                    timeout=args.max_time + 200,
+                    timeout=args.max_time + 200 if args.max_time else None,
                 )
                 code, stderr = proc.returncode, proc.stderr
             except subprocess.TimeoutExpired as exc:
@@ -265,7 +258,7 @@ def run_task(
         counts = metrics(load_events(events_path))
         row.update(counts)
         # OMP's --max-time stops the run itself, often with a stopReason other than "aborted".
-        if code in (124, 137) or timed_out or row["wall_s"] >= args.max_time:
+        if code in (124, 137) or timed_out or (args.max_time and row["wall_s"] >= args.max_time):
             timed_out = True
         row["timed_out"] = timed_out
         sh(
@@ -388,6 +381,12 @@ def add_run_args(ap: argparse.ArgumentParser) -> None:
         default=None,
         help="JSON object merged into upstream chat/completions request bodies",
     )
+    ap.add_argument(
+        "--max-steps",
+        type=int,
+        default=0,
+        help="model requests allowed per task (0 = no cap); the relay refuses the next one, which ends the run",
+    )
 
 
 def pending(args, out: Path, tasks: list[dict]) -> list[dict]:
@@ -436,6 +435,7 @@ def run_all(
                 "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(),
                 "prompt_template": PROMPT,
                 "max_time": args.max_time,
+                "max_steps": args.max_steps,
                 "concurrency": args.concurrency,
                 "cpus_per_task": args.cpus,
                 "memory_per_task": args.memory,
@@ -475,6 +475,7 @@ def run_all(
         capture_dir=capture_dir,
         api_key=api_key,
         extra_body=extra_body,
+        max_requests=args.max_steps,
     )
     state = {"done": len(tasks) - len(todo), "running": 0}
     stop = threading.Event()
@@ -493,6 +494,8 @@ def run_all(
             state["running"] += 1
         prompt_text, extra_prep, env = prepare(task)
         row = run_task(task, args, relay.port, out, prompt_text, extra_prep, env)
+        row["model_requests"] = relay.step_counts.get(task["instance_id"], 0)
+        row["step_limited"] = bool(args.max_steps) and row["model_requests"] > args.max_steps
         if finish_row:
             finish_row(task, row)
         with lock:
